@@ -1,5 +1,5 @@
 /target
-benchmarks/data/*.csv
+benchmarks/data/
 *.log
 .prompts/
 __pycache__/
