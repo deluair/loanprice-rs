@@ -7,7 +7,8 @@ use std::thread;
 
 use crate::analytics::{solve_spread_over_discounted_cf, RootSolverConfig};
 use crate::collateral::{
-    project_collateral_into_workspace, CollateralPrecomputed, CollateralWorkspace,
+    CollateralPeriodValues, CollateralPrecomputed, CollateralRingState, PoolCouponSpec,
+    TerminalRecoveryPolicy,
 };
 use crate::curve::ZeroCurve;
 use crate::error::{LoanpriceError, Result};
@@ -522,6 +523,266 @@ pub fn generate_scenario_path(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn step_fused_path_period(
+    deal: &DealSpec,
+    pre_coll: &CollateralPrecomputed,
+    pre_wf: &WaterfallPrecomputed,
+    coll_state: &mut CollateralRingState,
+    wf_ws: &mut WaterfallWorkspace,
+    period: u32,
+    m_idx: usize,
+    r_t: f64,
+    df_t: f64,
+    refi_t: f64,
+    y_t: f64,
+    p_shock: f64,
+    eta_call: f64,
+    disc_cf_sums_flat: &mut [f64],
+) -> Result<bool> {
+    let beg_bal = coll_state.beginning_balance();
+    let triggered_call = if let Some(cleanup_factor) = deal.call_spec.cleanup_call_factor {
+        period > 1 && beg_bal > 0.0 && (beg_bal * pre_coll.inv_init_bal) <= cleanup_factor
+    } else {
+        false
+    };
+
+    let p_vals = if triggered_call {
+        let annual_wac = match deal.collateral.coupon {
+            PoolCouponSpec::Fixed { annual_wac } => annual_wac,
+            PoolCouponSpec::Floating { spread, floor, cap } => {
+                let mut rate = (r_t + spread).max(floor);
+                if let Some(c) = cap {
+                    rate = rate.min(c);
+                }
+                rate.max(0.0)
+            }
+        };
+        let (_, prev_pipe_rec) = coll_state.prev_pipeline();
+        let scheduled_principal = beg_bal * deal.call_spec.call_price_factor;
+        let recovery_inflow = eta_call * prev_pipe_rec;
+        CollateralPeriodValues {
+            gross_interest: beg_bal * (annual_wac * (1.0 / 12.0)),
+            servicing_fee: beg_bal * pre_coll.serv_rate_m,
+            trustee_fee: beg_bal * pre_coll.trust_rate_m,
+            total_principal_proceeds: scheduled_principal + recovery_inflow,
+            ending_balance: 0.0,
+            pipeline_expected_recovery: 0.0,
+        }
+    } else {
+        coll_state.step_mc_period(
+            &deal.collateral,
+            pre_coll,
+            period,
+            m_idx,
+            r_t,
+            refi_t,
+            y_t,
+            p_shock,
+        )?
+    };
+
+    let is_last = triggered_call || period == pre_coll.t_end;
+    wf_ws.step_mc_period(
+        deal,
+        pre_wf,
+        p_vals,
+        period,
+        m_idx,
+        r_t,
+        df_t,
+        is_last,
+        disc_cf_sums_flat,
+    )?;
+    Ok(triggered_call || period == pre_coll.t_end)
+}
+
+/// Fused single-pass execution of one path (or antithetic pair) with zero intermediate
+/// `ScenarioPath` or `CollateralPeriodCashFlow` allocations and halved Box–Muller draws.
+#[allow(clippy::too_many_arguments)]
+fn run_fused_mc_unit(
+    deal: &DealSpec,
+    market: &StochasticMarketConfig,
+    pre_scen: &ScenarioPrecomputed,
+    pre_coll: &CollateralPrecomputed,
+    pre_wf: &WaterfallPrecomputed,
+    coll_a: &mut CollateralRingState,
+    coll_b: &mut CollateralRingState,
+    wf_a: &mut WaterfallWorkspace,
+    wf_b: &mut WaterfallWorkspace,
+    stream_id: u64,
+    has_antithetic_pair: bool,
+    disc_cf_sums_flat: &mut [f64],
+    pv_a: &mut [f64],
+    wal_a: &mut [f64],
+    loss_a: &mut [f64],
+    pv_b: &mut [f64],
+    wal_b: &mut [f64],
+    loss_b: &mut [f64],
+    trigger_breach_counts: &mut [usize],
+) -> Result<()> {
+    const DT: f64 = 1.0 / 12.0;
+    let t_end = pre_coll.t_end as usize;
+    let hw_ref = pre_scen.hw_shifts.as_deref();
+    let eta_call = match deal.collateral.terminal_recovery {
+        TerminalRecoveryPolicy::SettleAtMaturity { settlement_factor } => settlement_factor,
+        TerminalRecoveryPolicy::CollectPostMaturity => 1.0,
+    };
+    let mut rng = Xoshiro256PlusPlus::for_path(market.seed, stream_id);
+    let y0 = rng.next_standard_normal();
+
+    let (mut y_a, mut y_b) = (y0, -y0);
+    let (mut r_a, mut r_b) = (pre_scen.r0_init, pre_scen.r0_init);
+    let mut cum_a = NeumaierAccumulator::new();
+    let mut cum_b = NeumaierAccumulator::new();
+
+    coll_a.reset(deal.collateral.initial_balance, pre_coll.lag);
+    wf_a.reset_mc_path(deal);
+    let mut alive_a = true;
+
+    let mut alive_b = has_antithetic_pair;
+    if alive_b {
+        coll_b.reset(deal.collateral.initial_balance, pre_coll.lag);
+        wf_b.reset_mc_path(deal);
+    }
+
+    let one_m_exp_k = 1.0 - pre_scen.exp_k;
+    let has_prepay_vol = pre_scen.prepay_vol > 0.0;
+    let model_kind = match &market.short_rate {
+        ShortRateModel::HullWhite { .. } => 0_u8,
+        ShortRateModel::Vasicek { .. } => 1_u8,
+        ShortRateModel::Cir { .. } => 2_u8,
+    };
+    let (vas_theta, cir_kappa, cir_theta, cir_sigma) = match &market.short_rate {
+        ShortRateModel::Vasicek { theta, .. } => (*theta, 0.0, 0.0, 0.0),
+        ShortRateModel::Cir {
+            kappa,
+            theta,
+            sigma,
+            ..
+        } => (0.0, *kappa, *theta, *sigma),
+        ShortRateModel::HullWhite { .. } => (0.0, 0.0, 0.0, 0.0),
+    };
+
+    for m_idx in 0..t_end {
+        if !alive_a && !alive_b {
+            break;
+        }
+        let z0 = rng.next_standard_normal();
+        let z1 = rng.next_standard_normal();
+        let z2 = rng.next_standard_normal();
+
+        let eps_r = pre_scen.l00 * z0;
+        let eps_c = pre_scen.l10 * z0 + pre_scen.l11 * z1;
+        let eps_p = pre_scen.l20 * z0 + pre_scen.l21 * z1 + pre_scen.l22 * z2;
+
+        let period = (m_idx as u32) + 1;
+
+        if alive_a {
+            let r_t = match model_kind {
+                0 => {
+                    r_a = r_a * pre_scen.exp_k + pre_scen.vol_step * eps_r;
+                    r_a + hw_ref.map_or(0.0, |v| v[m_idx])
+                }
+                1 => {
+                    r_a =
+                        r_a * pre_scen.exp_k + vas_theta * one_m_exp_k + pre_scen.vol_step * eps_r;
+                    r_a
+                }
+                _ => {
+                    let r_pos = r_a.max(0.0);
+                    r_a = r_a
+                        + cir_kappa * (cir_theta - r_pos) * DT
+                        + cir_sigma * (r_pos * DT).sqrt() * eps_r;
+                    r_a.max(0.0)
+                }
+            };
+            cum_a.add(r_t * DT);
+            let df_t = (-cum_a.sum()).exp();
+            let refi_t = (r_t + market.mortgage_spread_over_short).max(0.0001);
+            y_a = pre_scen.phi_c * y_a + pre_scen.sqrt_1m_phi2 * eps_c;
+            let p_shock = if has_prepay_vol {
+                pre_scen.prepay_vol * eps_p + pre_scen.prepay_drift
+            } else {
+                0.0
+            };
+
+            let done = step_fused_path_period(
+                deal,
+                pre_coll,
+                pre_wf,
+                coll_a,
+                wf_a,
+                period,
+                m_idx,
+                r_t,
+                df_t,
+                refi_t,
+                y_a,
+                p_shock,
+                eta_call,
+                disc_cf_sums_flat,
+            )?;
+            if done {
+                wf_a.finalize_mc_path(pre_wf, pv_a, wal_a, loss_a, trigger_breach_counts);
+                alive_a = false;
+            }
+        }
+
+        if alive_b {
+            let r_t = match model_kind {
+                0 => {
+                    r_b = r_b * pre_scen.exp_k - pre_scen.vol_step * eps_r;
+                    r_b + hw_ref.map_or(0.0, |v| v[m_idx])
+                }
+                1 => {
+                    r_b =
+                        r_b * pre_scen.exp_k + vas_theta * one_m_exp_k - pre_scen.vol_step * eps_r;
+                    r_b
+                }
+                _ => {
+                    let r_pos = r_b.max(0.0);
+                    r_b = r_b + cir_kappa * (cir_theta - r_pos) * DT
+                        - cir_sigma * (r_pos * DT).sqrt() * eps_r;
+                    r_b.max(0.0)
+                }
+            };
+            cum_b.add(r_t * DT);
+            let df_t = (-cum_b.sum()).exp();
+            let refi_t = (r_t + market.mortgage_spread_over_short).max(0.0001);
+            y_b = pre_scen.phi_c * y_b - pre_scen.sqrt_1m_phi2 * eps_c;
+            let p_shock = if has_prepay_vol {
+                pre_scen.prepay_vol * (-eps_p) + pre_scen.prepay_drift
+            } else {
+                0.0
+            };
+
+            let done = step_fused_path_period(
+                deal,
+                pre_coll,
+                pre_wf,
+                coll_b,
+                wf_b,
+                period,
+                m_idx,
+                r_t,
+                df_t,
+                refi_t,
+                y_b,
+                p_shock,
+                eta_call,
+                disc_cf_sums_flat,
+            )?;
+            if done {
+                wf_b.finalize_mc_path(pre_wf, pv_b, wal_b, loss_b, trigger_breach_counts);
+                alive_b = false;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run the full multi-core (`std::thread::scope`) Monte Carlo CLO/RMBS waterfall across
 /// `market.num_paths` correlated rate/credit/prepayment paths, optionally solving OAS per tranche.
 pub fn run_monte_carlo_waterfall(
@@ -578,91 +839,178 @@ pub fn run_monte_carlo_waterfall(
         .min(num_paths)
         .max(1);
 
-    // Contiguous flat buffers per worker — zero Vec<Vec<_>>!
+    // Fixed-size deterministic blocks (64 paths = 32 antithetic pairs) keep worker
+    // `block_cf` strictly L1-resident as plain `f64` while guaranteeing bit-for-bit
+    // identical `to_bits()` reductions across ANY thread count (1, 2, 4, 8, 16+).
+    const BLOCK_PATHS: usize = 64;
+    const BLOCK_PAIRS: usize = BLOCK_PATHS / 2;
+    let use_antithetic = market_eff.antithetic;
+    let block_unit = if use_antithetic {
+        BLOCK_PAIRS
+    } else {
+        BLOCK_PATHS
+    };
+    let num_units = if use_antithetic {
+        num_paths.div_ceil(2)
+    } else {
+        num_paths
+    };
+    let num_blocks = num_units.div_ceil(block_unit);
+    let eff_threads = num_threads.min(num_blocks).max(1);
+    let base_blocks = num_blocks / eff_threads;
+    let rem_blocks = num_blocks % eff_threads;
+    let cf_block_len = horizon_len * num_tranches;
+
     struct WorkerAccum {
         chunk_len: usize,
         pv_flat: Vec<f64>,
         wal_flat: Vec<f64>,
         loss_flat: Vec<f64>,
         loss_counts: Vec<usize>,
-        disc_cf_sums_flat: Vec<NeumaierAccumulator>,
+        block_cf_flat: Vec<f64>,
         trigger_breach_counts: Vec<usize>,
     }
 
-    let base_chunk = num_paths / num_threads;
-    let remainder = num_paths % num_threads;
-
     let worker_results: Vec<Result<WorkerAccum>> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(num_threads);
-        let mut start = 0_usize;
+        let mut handles = Vec::with_capacity(eff_threads);
+        let mut block_start = 0_usize;
         let market_ref = &market_eff;
         let pre_scen_ref = &pre_scen;
         let pre_coll_ref = &pre_coll;
         let pre_wf_ref = &pre_wf;
 
-        for t_idx in 0..num_threads {
-            let chunk_len = base_chunk + usize::from(t_idx < remainder);
-            let end = start + chunk_len;
+        for t_idx in 0..eff_threads {
+            let n_blk = base_blocks + usize::from(t_idx < rem_blocks);
+            let block_end = block_start + n_blk;
+            let u_start = block_start * block_unit;
+            let u_end = (block_end * block_unit).min(num_units);
+            let p_start = if use_antithetic { u_start * 2 } else { u_start };
+            let p_end = if use_antithetic {
+                (u_end * 2).min(num_paths)
+            } else {
+                u_end
+            };
+            let chunk_len = p_end - p_start;
+
             handles.push(scope.spawn(move || -> Result<WorkerAccum> {
                 let mut pv_flat = vec![0.0_f64; num_tranches * chunk_len];
                 let mut wal_flat = vec![0.0_f64; num_tranches * chunk_len];
                 let mut loss_flat = vec![0.0_f64; num_tranches * chunk_len];
                 let mut loss_counts = vec![0_usize; num_tranches];
-                let mut disc_cf_sums_flat =
-                    vec![NeumaierAccumulator::new(); num_tranches * horizon_len];
+                let mut block_cf_flat = vec![0.0_f64; n_blk * cf_block_len];
+                let mut active_cf = vec![0.0_f64; cf_block_len];
                 let mut trigger_breach_counts = vec![0_usize; num_tests];
 
-                // Reusable workspaces allocated ONCE per thread — zero heap allocations inside loop!
-                let mut scen_ws = ScenarioWorkspace::new(horizon_len);
-                let mut coll_ws = CollateralWorkspace::new(pre_coll_ref);
-                let mut wf_ws = WaterfallWorkspace::new(pre_wf_ref);
-                let mut path_pv = vec![0.0_f64; num_tranches];
-                let mut path_wal = vec![0.0_f64; num_tranches];
-                let mut path_loss = vec![0.0_f64; num_tranches];
+                // Compact fused workspaces allocated ONCE per worker thread.
+                let mut coll_a = CollateralRingState::new(pre_coll_ref);
+                let mut coll_b = CollateralRingState::new(pre_coll_ref);
+                let mut wf_a = WaterfallWorkspace::new_for_mc(deal, pre_wf_ref);
+                let mut wf_b = WaterfallWorkspace::new_for_mc(deal, pre_wf_ref);
+                let mut pv_a = vec![0.0_f64; num_tranches];
+                let mut wal_a = vec![0.0_f64; num_tranches];
+                let mut loss_a = vec![0.0_f64; num_tranches];
+                let mut pv_b = vec![0.0_f64; num_tranches];
+                let mut wal_b = vec![0.0_f64; num_tranches];
+                let mut loss_b = vec![0.0_f64; num_tranches];
 
-                for (local_i, p_idx) in (start..end).enumerate() {
-                    let negate = market_ref.antithetic && (p_idx % 2 == 1);
-                    generate_scenario_into(
-                        market_ref,
-                        pre_scen_ref,
-                        p_idx as u64,
-                        negate,
-                        &mut scen_ws,
-                    );
-                    let _ = project_collateral_into_workspace(
-                        &deal.collateral,
-                        pre_coll_ref,
-                        &mut coll_ws,
-                        Some(&scen_ws.short_rates),
-                        Some(&scen_ws.refi_rates),
-                        Some(&scen_ws.credit_factors),
-                        Some(&scen_ws.prepay_shocks),
-                        deal.call_spec.cleanup_call_factor,
-                    )?;
-                    wf_ws.run_mc_path_into(
-                        deal,
-                        pre_wf_ref,
-                        &coll_ws.periods,
-                        &scen_ws.short_rates,
-                        &scen_ws.discount_factors,
-                        horizon_len,
-                        &mut path_pv,
-                        &mut path_wal,
-                        &mut path_loss,
-                        &mut disc_cf_sums_flat,
-                        &mut trigger_breach_counts,
-                    )?;
+                for local_b in 0..n_blk {
+                    let g_blk = block_start + local_b;
+                    let bu_start = g_blk * block_unit;
+                    let bu_end = (bu_start + block_unit).min(num_units);
+                    active_cf.fill(0.0);
 
-                    for j in 0..num_tranches {
-                        let dst = j * chunk_len + local_i;
-                        pv_flat[dst] = path_pv[j];
-                        wal_flat[dst] = path_wal[j];
-                        let loss = path_loss[j];
-                        loss_flat[dst] = loss;
-                        if loss > 1e-8 {
-                            loss_counts[j] += 1;
+                    if use_antithetic {
+                        for u_idx in bu_start..bu_end {
+                            let global_p = u_idx * 2;
+                            let local_a = global_p - p_start;
+                            let has_pair = global_p + 1 < num_paths;
+
+                            run_fused_mc_unit(
+                                deal,
+                                market_ref,
+                                pre_scen_ref,
+                                pre_coll_ref,
+                                pre_wf_ref,
+                                &mut coll_a,
+                                &mut coll_b,
+                                &mut wf_a,
+                                &mut wf_b,
+                                u_idx as u64,
+                                has_pair,
+                                &mut active_cf,
+                                &mut pv_a,
+                                &mut wal_a,
+                                &mut loss_a,
+                                &mut pv_b,
+                                &mut wal_b,
+                                &mut loss_b,
+                                &mut trigger_breach_counts,
+                            )?;
+
+                            for j in 0..num_tranches {
+                                let dst = j * chunk_len + local_a;
+                                pv_flat[dst] = pv_a[j];
+                                wal_flat[dst] = wal_a[j];
+                                let loss = loss_a[j];
+                                loss_flat[dst] = loss;
+                                if loss > 1e-8 {
+                                    loss_counts[j] += 1;
+                                }
+                            }
+                            if has_pair {
+                                let local_b_p = local_a + 1;
+                                for j in 0..num_tranches {
+                                    let dst = j * chunk_len + local_b_p;
+                                    pv_flat[dst] = pv_b[j];
+                                    wal_flat[dst] = wal_b[j];
+                                    let loss = loss_b[j];
+                                    loss_flat[dst] = loss;
+                                    if loss > 1e-8 {
+                                        loss_counts[j] += 1;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for p_idx in bu_start..bu_end {
+                            let local_i = p_idx - p_start;
+                            run_fused_mc_unit(
+                                deal,
+                                market_ref,
+                                pre_scen_ref,
+                                pre_coll_ref,
+                                pre_wf_ref,
+                                &mut coll_a,
+                                &mut coll_b,
+                                &mut wf_a,
+                                &mut wf_b,
+                                p_idx as u64,
+                                false,
+                                &mut active_cf,
+                                &mut pv_a,
+                                &mut wal_a,
+                                &mut loss_a,
+                                &mut pv_b,
+                                &mut wal_b,
+                                &mut loss_b,
+                                &mut trigger_breach_counts,
+                            )?;
+
+                            for j in 0..num_tranches {
+                                let dst = j * chunk_len + local_i;
+                                pv_flat[dst] = pv_a[j];
+                                wal_flat[dst] = wal_a[j];
+                                let loss = loss_a[j];
+                                loss_flat[dst] = loss;
+                                if loss > 1e-8 {
+                                    loss_counts[j] += 1;
+                                }
+                            }
                         }
                     }
+
+                    let blk_dst = local_b * cf_block_len;
+                    block_cf_flat[blk_dst..blk_dst + cf_block_len].copy_from_slice(&active_cf);
                 }
 
                 Ok(WorkerAccum {
@@ -671,11 +1019,11 @@ pub fn run_monte_carlo_waterfall(
                     wal_flat,
                     loss_flat,
                     loss_counts,
-                    disc_cf_sums_flat,
+                    block_cf_flat,
                     trigger_breach_counts,
                 })
             }));
-            start = end;
+            block_start = block_end;
         }
 
         let mut results = Vec::with_capacity(handles.len());
@@ -694,13 +1042,13 @@ pub fn run_monte_carlo_waterfall(
         results
     });
 
-    // Deterministic chunk-ordered merge into contiguous flat buffers [tranche * num_paths + path]
+    // Deterministic fixed-block merge (b = 0..num_blocks) guarantees bit-for-bit identical output across thread counts.
     let total_samples = num_tranches * num_paths;
     let mut all_pv_flat = vec![0.0_f64; total_samples];
     let mut all_wal_flat = vec![0.0_f64; total_samples];
     let mut all_loss_flat = vec![0.0_f64; total_samples];
     let mut merged_loss_counts = vec![0_usize; num_tranches];
-    let mut merged_disc_cf_flat = vec![NeumaierAccumulator::new(); num_tranches * horizon_len];
+    let mut merged_disc_cf_flat = vec![NeumaierAccumulator::new(); cf_block_len];
     let mut merged_breaches = vec![0_usize; num_tests];
 
     let mut path_cursor = 0_usize;
@@ -720,10 +1068,10 @@ pub fn run_monte_carlo_waterfall(
             all_loss_flat[dst_start..dst_start + c_len]
                 .copy_from_slice(&acc.loss_flat[src_start..src_start + c_len]);
             merged_loss_counts[j] += acc.loss_counts[j];
-
-            let cf_base = j * horizon_len;
-            for t in 0..horizon_len {
-                merged_disc_cf_flat[cf_base + t].merge(acc.disc_cf_sums_flat[cf_base + t]);
+        }
+        for blk_chunk in acc.block_cf_flat.chunks_exact(cf_block_len) {
+            for (dst, &src) in merged_disc_cf_flat.iter_mut().zip(blk_chunk.iter()) {
+                dst.add(src);
             }
         }
         path_cursor += c_len;
@@ -753,11 +1101,10 @@ pub fn run_monte_carlo_waterfall(
         let wal_summary = summarize_distribution(wal_slice, &wal_welford)?;
         let loss_summary = summarize_distribution(loss_slice, &loss_welford)?;
 
-        let cf_base = j * horizon_len;
-        let mean_disc_cf: Vec<f64> = merged_disc_cf_flat[cf_base..cf_base + horizon_len]
-            .iter()
-            .map(|a| a.sum() / nf)
-            .collect();
+        let mut mean_disc_cf = Vec::with_capacity(horizon_len);
+        for t in 0..horizon_len {
+            mean_disc_cf.push(merged_disc_cf_flat[t * num_tranches + j].sum() / nf);
+        }
         let oas = match target_prices {
             Some(prices) => Some(solve_oas_from_mean_discounted_cf(
                 &mean_disc_cf,

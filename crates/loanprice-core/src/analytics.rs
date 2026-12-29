@@ -8,7 +8,7 @@ use crate::collateral::project_collateral_pool;
 use crate::curve::ZeroCurve;
 use crate::error::{LoanpriceError, Result};
 use crate::linalg::NeumaierAccumulator;
-use crate::waterfall::{run_waterfall_from_collateral, DealSpec, WaterfallResult};
+use crate::waterfall::{DealSpec, WaterfallPrecomputed, WaterfallResult, WaterfallWorkspace};
 
 /// Stopping tolerances and iteration budget for 1D scalar root-finding.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -960,16 +960,28 @@ pub fn compute_yield_to_worst(
     let horizon = deal.collateral.total_horizon_months();
     let mut evaluated: Vec<(u32, WorstScenario, EffectiveInterestRateResult)> = Vec::new();
 
-    // Project the deterministic collateral schedule ONCE and reuse across all candidate calls.
+    // Project the deterministic collateral schedule ONCE and reuse precomputed metadata + workspace.
     let base_collateral = project_collateral_pool(&deal.collateral, index_rates)?;
+    let pre_wf = WaterfallPrecomputed::new(deal)?;
+    let mut wf_ws = WaterfallWorkspace::new(&pre_wf);
+    let mut cfs_buf = Vec::with_capacity(base_collateral.periods.len());
 
     // 1. Natural deal run (cleanup call if triggered, else scheduled maturity)
-    let natural = run_waterfall_from_collateral(deal, &base_collateral, index_rates, None)?;
-    let nat_cfs: Vec<f64> = natural.tranche_cash_flows[tranche_index]
-        .iter()
-        .map(|p| p.total_cash_flow)
-        .collect();
-    let nat_irr = solve_irr(market_price, &nat_cfs, config)?;
+    let natural = wf_ws.run_deterministic_from_collateral_into(
+        deal,
+        &pre_wf,
+        &base_collateral,
+        index_rates,
+        None,
+        false,
+    )?;
+    cfs_buf.clear();
+    cfs_buf.extend(
+        natural.tranche_cash_flows[tranche_index]
+            .iter()
+            .map(|p| p.total_cash_flow),
+    );
+    let nat_irr = solve_irr(market_price, &cfs_buf, config)?;
     let (nat_month, nat_scenario) = match natural.call_executed_month {
         Some(m) => (m, WorstScenario::CleanupCall(m)),
         None => (
@@ -979,17 +991,23 @@ pub fn compute_yield_to_worst(
     };
     evaluated.push((nat_month, nat_scenario, nat_irr));
 
-    // If natural run triggered a cleanup call, also evaluate pure maturity without cleanup call.
+    // If natural run triggered a cleanup call, also evaluate pure maturity without cleanup call or cloning deal.
     if natural.call_executed_month.is_some() {
-        let mut no_cleanup = deal.clone();
-        no_cleanup.call_spec.cleanup_call_factor = None;
-        let mat_res =
-            run_waterfall_from_collateral(&no_cleanup, &base_collateral, index_rates, None)?;
-        let mat_cfs: Vec<f64> = mat_res.tranche_cash_flows[tranche_index]
-            .iter()
-            .map(|p| p.total_cash_flow)
-            .collect();
-        let mat_irr = solve_irr(market_price, &mat_cfs, config)?;
+        let mat_res = wf_ws.run_deterministic_from_collateral_into(
+            deal,
+            &pre_wf,
+            &base_collateral,
+            index_rates,
+            None,
+            true,
+        )?;
+        cfs_buf.clear();
+        cfs_buf.extend(
+            mat_res.tranche_cash_flows[tranche_index]
+                .iter()
+                .map(|p| p.total_cash_flow),
+        );
+        let mat_irr = solve_irr(market_price, &cfs_buf, config)?;
         evaluated.push((
             mat_res.collateral.periods.len() as u32,
             WorstScenario::Maturity,
@@ -1022,6 +1040,7 @@ pub fn compute_yield_to_worst(
         let rem = call_months.len() % num_threads;
         let coll_ref = &base_collateral;
         let months_ref = &call_months;
+        let pre_wf_ref = &pre_wf;
 
         let chunk_evals: Vec<Result<Vec<(u32, WorstScenario, EffectiveInterestRateResult)>>> =
             thread::scope(|scope| {
@@ -1031,19 +1050,25 @@ pub fn compute_yield_to_worst(
                     let c_len = base_chunk + usize::from(t_idx < rem);
                     let slice = &months_ref[start..start + c_len];
                     handles.push(scope.spawn(move || {
+                        let mut local_ws = WaterfallWorkspace::new(pre_wf_ref);
+                        let mut local_cfs = Vec::with_capacity(coll_ref.periods.len());
                         let mut local = Vec::with_capacity(slice.len());
                         for &m in slice {
-                            let res = run_waterfall_from_collateral(
+                            let res = local_ws.run_deterministic_from_collateral_into(
                                 deal,
+                                pre_wf_ref,
                                 coll_ref,
                                 index_rates,
                                 Some(m),
+                                false,
                             )?;
-                            let cfs: Vec<f64> = res.tranche_cash_flows[tranche_index]
-                                .iter()
-                                .map(|p| p.total_cash_flow)
-                                .collect();
-                            let irr = solve_irr(market_price, &cfs, config)?;
+                            local_cfs.clear();
+                            local_cfs.extend(
+                                res.tranche_cash_flows[tranche_index]
+                                    .iter()
+                                    .map(|p| p.total_cash_flow),
+                            );
+                            let irr = solve_irr(market_price, &local_cfs, config)?;
                             local.push((m, WorstScenario::OptionalCall(m), irr));
                         }
                         Ok(local)
@@ -1067,12 +1092,21 @@ pub fn compute_yield_to_worst(
         }
     } else {
         for m in call_months {
-            let res = run_waterfall_from_collateral(deal, &base_collateral, index_rates, Some(m))?;
-            let cfs: Vec<f64> = res.tranche_cash_flows[tranche_index]
-                .iter()
-                .map(|p| p.total_cash_flow)
-                .collect();
-            let irr = solve_irr(market_price, &cfs, config)?;
+            let res = wf_ws.run_deterministic_from_collateral_into(
+                deal,
+                &pre_wf,
+                &base_collateral,
+                index_rates,
+                Some(m),
+                false,
+            )?;
+            cfs_buf.clear();
+            cfs_buf.extend(
+                res.tranche_cash_flows[tranche_index]
+                    .iter()
+                    .map(|p| p.total_cash_flow),
+            );
+            let irr = solve_irr(market_price, &cfs_buf, config)?;
             evaluated.push((m, WorstScenario::OptionalCall(m), irr));
         }
     }

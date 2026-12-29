@@ -5,7 +5,7 @@
 use std::thread;
 
 use crate::analytics::{brent_root, solve_loan_eir, RootSolverConfig};
-use crate::collateral::cdr_to_mdr;
+use crate::collateral::{cdr_to_mdr, powi_m1};
 use crate::error::{LoanpriceError, Result};
 use crate::linalg::{
     dot_unrolled4_raw, normal_cdf, normal_inv_cdf, var_and_expected_shortfall_with_scratch,
@@ -873,6 +873,21 @@ fn simulate_raroc_market_paths(
         }
     };
 
+    let (model_kind, vas_theta, cir_kappa, cir_theta, cir_sigma) = match &mc_cfg.short_rate {
+        ShortRateModel::Vasicek { theta, .. } => (0_u8, *theta, 0.0, 0.0, 0.0),
+        ShortRateModel::Cir {
+            kappa,
+            theta,
+            sigma,
+            ..
+        } => (1_u8, 0.0, *kappa, *theta, *sigma),
+        ShortRateModel::HullWhite { .. } => (2_u8, 0.0, 0.0, 0.0, 0.0),
+    };
+    let one_m_exp_k = 1.0 - exp_k_const;
+    let use_antithetic = mc_cfg.antithetic;
+    let use_fj = mc_cfg.use_frye_jacobs_lgd;
+    let fixed_lgd = spec.lgd;
+
     let worker_statuses: Vec<Result<()>> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(num_threads);
         let mut block_start = 0_usize;
@@ -907,85 +922,194 @@ fn simulate_raroc_market_paths(
                     let wcf_blk = &mut bwcf_slice[blk_base..blk_base + horizon];
                     let wrf_blk = &mut bwrf_slice[blk_base..blk_base + horizon];
 
-                    for p_idx in bp_start..bp_end {
-                        let local_p = p_idx - p_start;
-                        let negate = mc_cfg.antithetic && (p_idx % 2 == 1);
-                        let stream_id = if mc_cfg.antithetic {
-                            (p_idx / 2) as u64
-                        } else {
-                            p_idx as u64
-                        };
-                        let mut rng = Xoshiro256PlusPlus::for_path(mc_cfg.seed, stream_id);
-                        let sign = if negate { -1.0 } else { 1.0 };
+                    if use_antithetic {
+                        let mut p_idx = bp_start;
+                        while p_idx < bp_end {
+                            let local_a = p_idx - p_start;
+                            let has_pair = p_idx + 1 < bp_end;
+                            let stream_id = (p_idx / 2) as u64;
+                            let mut rng = Xoshiro256PlusPlus::for_path(mc_cfg.seed, stream_id);
+                            let y0 = rng.next_standard_normal();
 
-                        let mut y = sign * rng.next_standard_normal();
-                        let mut r_state = r0_init;
-                        let mut cum_r_dt = NeumaierAccumulator::new();
-                        let mut surv = 1.0_f64;
-                        let mut path_af = NeumaierAccumulator::new();
-                        let row_base = local_p * horizon;
+                            let mut y_a = y0;
+                            let mut r_a = r0_init;
+                            let mut cum_a = NeumaierAccumulator::new();
+                            let mut surv_a = 1.0_f64;
+                            let mut af_a = NeumaierAccumulator::new();
+                            let row_a = local_a * horizon;
 
-                        for m in 0..horizon {
-                            let z0 = sign * rng.next_standard_normal();
-                            let z1 = sign * rng.next_standard_normal();
-                            let eps_r = z0;
-                            let eps_c = corr_rc * z0 + sqrt_1m_corr2 * z1;
+                            let mut y_b = -y0;
+                            let mut r_b = r0_init;
+                            let mut cum_b = NeumaierAccumulator::new();
+                            let mut surv_b = 1.0_f64;
+                            let mut af_b = NeumaierAccumulator::new();
+                            let row_b = (local_a + 1) * horizon;
 
-                            let r_t = match &mc_cfg.short_rate {
-                                ShortRateModel::Vasicek { theta, .. } => {
-                                    r_state = r_state * exp_k_const
-                                        + theta * (1.0 - exp_k_const)
-                                        + vol_step_const * eps_r;
-                                    r_state
-                                }
-                                ShortRateModel::Cir {
-                                    kappa,
-                                    theta,
-                                    sigma,
-                                    ..
-                                } => {
-                                    let r_pos = r_state.max(0.0);
-                                    r_state = r_state
-                                        + kappa * (theta - r_pos) * dt
-                                        + sigma * (r_pos * dt).sqrt() * eps_r;
-                                    r_state.max(0.0)
-                                }
-                                ShortRateModel::HullWhite { .. } => {
-                                    r_state = r_state * exp_k_const + vol_step_const * eps_r;
-                                    let shift = hw_ref.map_or(0.0, |v| v[m]);
-                                    r_state + shift
-                                }
-                            };
+                            for m in 0..horizon {
+                                let z0 = rng.next_standard_normal();
+                                let z1 = rng.next_standard_normal();
+                                let eps_c = corr_rc * z0 + sqrt_1m_corr2 * z1;
 
-                            cum_r_dt.add(r_t * dt);
-                            let df_t = (-cum_r_dt.sum()).exp();
-                            path_af.add(df_t * dt);
-
-                            y = phi_c * y + sqrt_1m_phi2 * eps_c;
-                            let arg = a_vas - b_vas * y;
-                            let mdr_t = normal_cdf(arg).clamp(0.0, 1.0 - 1e-12);
-                            let lgd_t = if mc_cfg.use_frye_jacobs_lgd {
-                                if mdr_t <= 1e-15 {
-                                    0.0
-                                } else if mdr_t >= 1.0 - 1e-15 {
-                                    1.0
+                                // Path A (+z)
+                                let r_ta = match model_kind {
+                                    0 => {
+                                        r_a = r_a * exp_k_const
+                                            + vas_theta * one_m_exp_k
+                                            + vol_step_const * z0;
+                                        r_a
+                                    }
+                                    1 => {
+                                        let rp = r_a.max(0.0);
+                                        r_a = r_a
+                                            + cir_kappa * (cir_theta - rp) * dt
+                                            + cir_sigma * (rp * dt).sqrt() * z0;
+                                        r_a.max(0.0)
+                                    }
+                                    _ => {
+                                        r_a = r_a * exp_k_const + vol_step_const * z0;
+                                        r_a + hw_ref.map_or(0.0, |v| v[m])
+                                    }
+                                };
+                                cum_a.add(r_ta * dt);
+                                let df_a = (-cum_a.sum()).exp();
+                                af_a.add(df_a * dt);
+                                y_a = phi_c * y_a + sqrt_1m_phi2 * eps_c;
+                                let arg_a = a_vas - b_vas * y_a;
+                                let mdr_a = normal_cdf(arg_a).clamp(0.0, 1.0 - 1e-12);
+                                let lgd_a = if use_fj {
+                                    if mdr_a <= 1e-15 {
+                                        0.0
+                                    } else if mdr_a >= 1.0 - 1e-15 {
+                                        1.0
+                                    } else {
+                                        (normal_cdf(arg_a - fj_k) / mdr_a).clamp(0.0, 1.0)
+                                    }
                                 } else {
-                                    (normal_cdf(arg - fj_k) / mdr_t).clamp(0.0, 1.0)
+                                    fixed_lgd
+                                };
+                                let dq_a = surv_a * mdr_a;
+                                surv_a *= 1.0 - mdr_a;
+                                let w_cf_a = df_a * surv_a * dt;
+                                lw_slice[row_a + m] = df_a * dq_a * lgd_a;
+                                wcf_blk[m].add(w_cf_a);
+                                wrf_blk[m].add(w_cf_a * (r_ta + ftp_spread));
+
+                                // Path B (-z)
+                                if has_pair {
+                                    let r_tb = match model_kind {
+                                        0 => {
+                                            r_b = r_b * exp_k_const + vas_theta * one_m_exp_k
+                                                - vol_step_const * z0;
+                                            r_b
+                                        }
+                                        1 => {
+                                            let rp = r_b.max(0.0);
+                                            r_b = r_b + cir_kappa * (cir_theta - rp) * dt
+                                                - cir_sigma * (rp * dt).sqrt() * z0;
+                                            r_b.max(0.0)
+                                        }
+                                        _ => {
+                                            r_b = r_b * exp_k_const - vol_step_const * z0;
+                                            r_b + hw_ref.map_or(0.0, |v| v[m])
+                                        }
+                                    };
+                                    cum_b.add(r_tb * dt);
+                                    let df_b = (-cum_b.sum()).exp();
+                                    af_b.add(df_b * dt);
+                                    y_b = phi_c * y_b - sqrt_1m_phi2 * eps_c;
+                                    let arg_b = a_vas - b_vas * y_b;
+                                    let mdr_b = normal_cdf(arg_b).clamp(0.0, 1.0 - 1e-12);
+                                    let lgd_b = if use_fj {
+                                        if mdr_b <= 1e-15 {
+                                            0.0
+                                        } else if mdr_b >= 1.0 - 1e-15 {
+                                            1.0
+                                        } else {
+                                            (normal_cdf(arg_b - fj_k) / mdr_b).clamp(0.0, 1.0)
+                                        }
+                                    } else {
+                                        fixed_lgd
+                                    };
+                                    let dq_b = surv_b * mdr_b;
+                                    surv_b *= 1.0 - mdr_b;
+                                    let w_cf_b = df_b * surv_b * dt;
+                                    lw_slice[row_b + m] = df_b * dq_b * lgd_b;
+                                    wcf_blk[m].add(w_cf_b);
+                                    wrf_blk[m].add(w_cf_b * (r_tb + ftp_spread));
                                 }
-                            } else {
-                                spec.lgd
-                            };
-
-                            let dq_t = surv * mdr_t;
-                            surv *= 1.0 - mdr_t;
-
-                            let w_cf = df_t * surv * dt;
-                            let rf = r_t + ftp_spread;
-                            lw_slice[row_base + m] = df_t * dq_t * lgd_t;
-                            wcf_blk[m].add(w_cf);
-                            wrf_blk[m].add(w_cf * rf);
+                            }
+                            af_blk.add(af_a.sum());
+                            if has_pair {
+                                af_blk.add(af_b.sum());
+                            }
+                            p_idx += 2;
                         }
-                        af_blk.add(path_af.sum());
+                    } else {
+                        for p_idx in bp_start..bp_end {
+                            let local_p = p_idx - p_start;
+                            let mut rng = Xoshiro256PlusPlus::for_path(mc_cfg.seed, p_idx as u64);
+
+                            let mut y = rng.next_standard_normal();
+                            let mut r_state = r0_init;
+                            let mut cum_r_dt = NeumaierAccumulator::new();
+                            let mut surv = 1.0_f64;
+                            let mut path_af = NeumaierAccumulator::new();
+                            let row_base = local_p * horizon;
+
+                            for m in 0..horizon {
+                                let z0 = rng.next_standard_normal();
+                                let z1 = rng.next_standard_normal();
+                                let eps_c = corr_rc * z0 + sqrt_1m_corr2 * z1;
+
+                                let r_t = match model_kind {
+                                    0 => {
+                                        r_state = r_state * exp_k_const
+                                            + vas_theta * one_m_exp_k
+                                            + vol_step_const * z0;
+                                        r_state
+                                    }
+                                    1 => {
+                                        let r_pos = r_state.max(0.0);
+                                        r_state = r_state
+                                            + cir_kappa * (cir_theta - r_pos) * dt
+                                            + cir_sigma * (r_pos * dt).sqrt() * z0;
+                                        r_state.max(0.0)
+                                    }
+                                    _ => {
+                                        r_state = r_state * exp_k_const + vol_step_const * z0;
+                                        r_state + hw_ref.map_or(0.0, |v| v[m])
+                                    }
+                                };
+
+                                cum_r_dt.add(r_t * dt);
+                                let df_t = (-cum_r_dt.sum()).exp();
+                                path_af.add(df_t * dt);
+
+                                y = phi_c * y + sqrt_1m_phi2 * eps_c;
+                                let arg = a_vas - b_vas * y;
+                                let mdr_t = normal_cdf(arg).clamp(0.0, 1.0 - 1e-12);
+                                let lgd_t = if use_fj {
+                                    if mdr_t <= 1e-15 {
+                                        0.0
+                                    } else if mdr_t >= 1.0 - 1e-15 {
+                                        1.0
+                                    } else {
+                                        (normal_cdf(arg - fj_k) / mdr_t).clamp(0.0, 1.0)
+                                    }
+                                } else {
+                                    fixed_lgd
+                                };
+
+                                let dq_t = surv * mdr_t;
+                                surv *= 1.0 - mdr_t;
+
+                                let w_cf = df_t * surv * dt;
+                                lw_slice[row_base + m] = df_t * dq_t * lgd_t;
+                                wcf_blk[m].add(w_cf);
+                                wrf_blk[m].add(w_cf * (r_t + ftp_spread));
+                            }
+                            af_blk.add(path_af.sum());
+                        }
                     }
                 }
                 Ok(())
@@ -1061,7 +1185,7 @@ fn fill_scheduled_beginning_balances(
                 LoanAmortization::LinearPrincipal => drawn_principal / (horizon_months as f64),
                 LoanAmortization::LevelPay => {
                     if r_m > 0.0 {
-                        let denom = (rem * r_m.ln_1p()).exp_m1();
+                        let denom = powi_m1(r_m, (horizon_months - m) as u32);
                         (bal * (r_m / denom)).min(bal)
                     } else {
                         bal / rem
@@ -1138,7 +1262,7 @@ fn evaluate_raroc_on_paths_ws(
             .min(num_paths)
             .max(1);
 
-        if num_threads > 1 && total_ops >= 200_000 {
+        if num_threads > 1 && total_ops >= 2_000_000 {
             let base_chunk = num_paths / num_threads;
             let remainder = num_paths % num_threads;
             let ead_ref = &ws.ead_buf[..horizon];

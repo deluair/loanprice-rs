@@ -26,7 +26,7 @@ Pricing a multi-tranche CLO or RMBS deal—or solving a loan's break-even RAROC 
 
 ## Live Measured Benchmarks
 
-All timings below are taken verbatim from [`benchmarks/results.json`](benchmarks/results.json) (measured `2026-12-29T05:11:19Z`, seed `42`, uncapped across all engines).
+All timings and empirical outputs below are populated exclusively from [`benchmarks/results.json`](benchmarks/results.json) (measured `2026-12-29T17:43:20Z`, seed `42`, uncapped across all engines).
 
 **Scale workload (`benchmarks/data/scale.csv`):** 2,898 quarterly observations of Federal Reserve Financial Accounts (Z.1) securitization series (`1945-10-01` to `2026-07-01`) anchored to the 14-tenor U.S. Treasury CMT yield curve (`2026-12-14`), running the canonical 6-tranche `$500M` CLO/RMBS structure (AAA `$315M`, AA `$60M`, A `$35M`, BBB `$30M`, BB `$20M`, Equity `$40M`) over 360 monthly periods × **10,000 antithetic Monte Carlo paths** (OAS per tranche) plus analytic and 10,000-path stochastic RAROC hurdle solvers. Protocol: 1 cold run + 3 warm runs (median reported).
 
@@ -34,29 +34,32 @@ All timings below are taken verbatim from [`benchmarks/results.json`](benchmarks
 
 | Host | Arch / Threads | Engine | Cold (ms) | Warm Median (ms) | Min–Max (ms) | Throughput (paths/s) | Same-Host Speedup |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `b2` | Linux x86_64, Ryzen 7 6800H (16T) | **Rust (`loanprice-cli`)** | 132.74 | **117.38** | 116.26–117.78 | 85,196 | **1.00×** |
-| `b2` | Linux x86_64, Ryzen 7 6800H | Python 3.12.3 + NumPy 2.6.0 / SciPy | 891.86 | 926.02 | 894.23–974.06 | 10,799 | **7.89×** slower |
-| `m4` | macOS ARM64, Apple M4 (10T) | **Rust (`loanprice-cli`)** | 129.81 | **133.36** | 124.86–134.53 | 74,984 | **1.00×** |
-| `m4` | macOS ARM64, Apple M4 | Python 3.12.13 + NumPy 2.6.0 / SciPy | 691.22 | 778.19 | 734.45–780.62 | 12,850 | **5.84×** slower |
-| `m5` | macOS ARM64, Apple M5 (10T) | **Rust (`loanprice-cli`)** | 107.40 | **117.92** | 110.00–122.67 | 84,801 | **1.00×** |
-| `m5` | macOS ARM64, Apple M5 | R 4.6.2 (2026-10-29) | 4,026.00 | 3,845.00 | 3,816.00–4,052.00 | 2,601 | **32.61×** slower |
-| `mm4` | macOS ARM64, Mac Mini M4 (10T) | **Rust (`loanprice-cli`)** | 140.06 | **141.85** | 138.04–178.45 | 70,499 | **1.00×** |
-| `mm4` | macOS ARM64, Mac Mini M4 | StataNow 19.5 SE (Mata, uncapped) | 5,151.00 | 4,972.00 | 4,797.00–5,376.00 | 2,011 | **35.05×** slower |
-| `ms5` | macOS ARM64 (18T) | **Rust (`loanprice-cli`)** | 61.44 | **64.82** | 63.67–64.99 | 154,262 | 1.81× faster than `b2` |
+| `b2` | Linux x86_64, AMD Ryzen 7 6800H (16T) | **Rust (`loanprice-cli`)** | 74.82 | **77.19** | 71.69–96.20 | 129,547 | **1.00×** |
+| `b2` | Linux x86_64, AMD Ryzen 7 6800H | Python 3.12.3 + NumPy 2.6.0 / SciPy | 896.76 | 895.60 | 893.22–937.72 | 11,166 | **11.60×** slower |
+| `m4` | macOS ARM64 (10T) | **Rust (`loanprice-cli`)** | 69.64 | **69.80** | 69.02–70.77 | 143,270 | **1.00×** |
+| `m4` | macOS ARM64 | Python 3.12.13 + NumPy 2.6.0 / SciPy | 581.39 | 569.06 | 567.09–576.33 | 17,573 | **8.15×** slower |
+| `mm4` | macOS ARM64 (10T) | **Rust (`loanprice-cli`)** | 105.83 | **110.34** | 99.45–115.67 | 90,628 | **1.00×** |
+| `mm4` | macOS ARM64 | StataNow 19.5 SE (Mata, uncapped) | 5,899.00 | 5,242.00 | 5,225.00–5,715.00 | 1,908 | **47.51×** slower |
+| `ms5` | macOS ARM64 (18T) | **Rust (`loanprice-cli`)** | 28.02 | **27.63** | 27.51–27.97 | 361,928 | 2.79× faster than `b2` |
+| `m5` | macOS ARM64 | R 4.6.2 (`r_m5`) & Rust (`rust_m5`) | — | — | — | — | **Failed (`r_rc = -1`)** |
 
-- Python peak RSS on `b2` was `398.88 MB` (`results.json` field `python_b2.peak_rss_mb`; note `python_m4` logs macOS `ru_maxrss` in KB as `451728.0`, ≈ `441.1 MB`).
-- Single-thread scaling reference on `b2` (recorded in [`docs/AUDIT_REPORT.md`](docs/AUDIT_REPORT.md)): `1T = 975.02 ms` vs. `16T = 117.34 ms` (`8.31×` multi-core speedup on 8 physical cores / 16 SMT threads).
-- Every engine in `benchmarks/results.json` ran to completion with exit code `0` (`primary_rc = 0`, `r_rc = 0`, `stata_rc = 0`, `m4_rc = 0`, `ms5_rc = 0`).
+- **Missing `m5` / R 4.6.2 run (`r_rc = -1`):** In [`benchmarks/results.json`](benchmarks/results.json), both `engines.r_m5` and `engines.rust_m5` are `null` because the fleet staging push to `m5` aborted (`rsync(1786): error: /Users/ratna/scratch/rust-econ-fleet/stage/loanprice-rs/benchmarks/.python_results.json.0RmSZ1p2Zv: open (2) in /Users/ratna: No such file or directory`). All other hosts (`primary_rc = 0`, `stata_rc = 0`, `m4_rc = 0`, `ms5_rc = 0`) completed cleanly.
+- **Single-thread vs. multi-thread scaling (from `threads_scaling` in `results.json`):**
+  - `b2` (`16T` vs `1T`): `531.23 ms` (`538.43 ms` cold) → `77.19 ms` (**`6.88×`** scaling; even `1T` Rust is `1.69×` faster than vectorized NumPy at `895.60 ms` on `b2`).
+  - `m4` (`10T` vs `1T`): `361.02 ms` (`365.56 ms` cold) → `69.80 ms` (**`5.17×`** scaling).
+  - `mm4` (`10T` vs `1T`): `435.63 ms` (`440.37 ms` cold) → `110.34 ms` (**`3.95×`** scaling; `1T` Rust is `12.03×` faster than StataNow 19.5 SE on `mm4`).
+  - `ms5` (`18T` vs `1T`): `279.37 ms` (`280.51 ms` cold) → `27.63 ms` (**`10.11×`** scaling).
+- **Memory footprint:** Python peak RSS on `b2` was `396.01 MB` (`python_b2.peak_rss_mb`; `python_m4` logs macOS `ru_maxrss` in KiB as `439392.0`, ≈ `429.09 MiB`).
 
 ### Parity Suite Timings (1,000 Paths + Stress & YTW, `parity.csv`)
 
 | Engine (Host) | Full `parity` Elapsed (ms) | `parity_bench` Warm Median (ms) | Speedup vs. Rust (`b2`, full `parity`) |
 | :--- | ---: | ---: | ---: |
-| **Rust (`b2`, 16T)** | **15.11** | — | **1.00×** |
-| Python 3.12.13 (`m4`) | 97.96 | 87.81 | 6.48× slower |
-| Python 3.12.3 (`b2`) | 176.37 | 156.74 | **11.67×** slower |
-| StataNow 19.5 SE (`mm4`) | 535.00 | 509.00 | 35.40× slower |
-| R 4.6.2 (`m5`) | 683.00 | 294.00 | 45.20× slower |
+| **Rust (`b2`, 16T)** | **11.10** | — | **1.00×** |
+| Python 3.12.13 (`m4`) | 112.60 | 91.85 | 10.15× slower |
+| Python 3.12.3 (`b2`) | 172.45 | 156.24 | **15.54×** slower |
+| StataNow 19.5 SE (`mm4`) | 640.00 | 615.00 | 57.67× slower |
+| R 4.6.2 (`m5`) | — | — | Failed (`r_rc = -1`, `r_m5 = null`) |
 
 ### Empirical Benchmark Outputs (`rust_b2`, `scale.csv`)
 
@@ -315,18 +318,18 @@ matrix list e(tranches)
 
 ## Numerical Parity & Local Verification
 
-Evaluated directly against [`benchmarks/results.json`](benchmarks/results.json) using `benchmarks/compare_parity.py` (parity tolerance `1e-10` on rates, ratios, WAL, IRR/EIR, duration/convexity, Z-spread, YTW, OC/IC dates & cures, RAROC, and per-$1-par normalized dollar cash flows; Monte Carlo statistical tolerance `|z| <= 4.5` across independent PRNG streams):
+Evaluated directly against [`benchmarks/results.json`](benchmarks/results.json) using the comparators in [`benchmarks/compare_parity.py`](benchmarks/compare_parity.py) (parity tolerance `1e-10` on rates, ratios, WAL, IRR/EIR, duration/convexity, Z-spread, YTW, OC/IC dates & cures, RAROC, and per-$1-par normalized dollar cash flows; Monte Carlo statistical tolerance `|z| <= 4.5` across independent PRNG streams):
 
 | Comparison | Deterministic Checks | Max Normalized Abs Diff (Worst Field) | MC Statistical Checks | Max `|z|`-Score (Worst Metric) |
 | :--- | :---: | :--- | :---: | :--- |
-| Rust (`b2`) vs. Python 3.12 / NumPy 2.6 / SciPy (`b2`) | **259 / 259 PASS** | `2.842e-13` (`tranche_AA.analytic_convexity`) | **37 / 37 PASS** | `1.199` (`parity_mc_mc_Equity.oas_bps`) |
-| Rust (`b2`) vs. Python 3.12 / NumPy 2.6 / SciPy (`m4`) | **259 / 259 PASS** | `2.842e-13` (`tranche_AA.analytic_convexity`) | **37 / 37 PASS** | `1.199` (`parity_mc_mc_Equity.oas_bps`) |
-| Rust (`b2`) vs. R 4.6.2 (`m5`) | **259 / 259 PASS** | `5.969e-13` (`tranche_BBB.analytic_convexity`) | **37 / 37 PASS** | `1.470` (`raroc_mc_scale.expected_loss`) |
-| Rust (`b2`) vs. StataNow 19.5 SE (`mm4`) | **259 / 259 PASS** | `6.537e-13` (`tranche_BBB.analytic_convexity`) | **37 / 37 PASS** | `0.790` (`parity_mc_mc_Equity.pv_mean`) |
+| Rust (`b2`) vs. Python 3.12.3 / NumPy 2.6.0 / SciPy (`b2`) | **258 / 258 PASS** | `3.411e-13` (`tranche_AA.analytic_convexity`, rel `3.896e-15`) | **37 / 37 PASS** | `1.1993` (`parity_mc_Equity.oas_bps`) |
+| Rust (`b2`) vs. Python 3.12.13 / NumPy 2.6.0 / SciPy (`m4`) | **258 / 258 PASS** | `3.411e-13` (`tranche_AA.analytic_convexity`, rel `3.896e-15`) | **37 / 37 PASS** | `1.1993` (`parity_mc_Equity.oas_bps`) |
+| Rust (`b2`) vs. StataNow 19.5 SE (`mm4`) | **258 / 258 PASS** | `6.821e-13` (`tranche_BBB.analytic_convexity`, rel `5.835e-15`) | **37 / 37 PASS** | `0.7905` (`parity_mc_Equity.pv_mean`) |
+| Rust (`b2`) vs. R 4.6.2 (`m5`) | — | Skipped in `results.json` (`r_m5 = null`, `r_rc = -1` rsync failure) | — | — |
 
-**Cross-architecture Rust determinism:**
-- Apple Silicon ARM64 (`m5` 10T, `mm4` 10T, `m4` 10T, `ms5` 18T): **bit-for-bit identical** (`0.0` diff across all JSON estimate fields regardless of thread count).
-- x86_64 Linux (`b2`) vs. ARM64 macOS (`m5`): max deterministic diff `1.776e-15` (`wf_A.wal_years`); max Monte Carlo PV abs diff `5.960e-08` on `$333M` AAA PV (`1.79e-16` relative).
+**Cross-architecture Rust determinism (`benchmarks/results.json`):**
+- ARM64 macOS hosts (`rust_m4` 10T, `rust_mm4` 10T, `rust_ms5` 18T): **bit-for-bit identical** (`0.0` diff across all JSON estimate fields regardless of thread count).
+- x86_64 Linux (`rust_b2`) vs. ARM64 macOS (`rust_m4`): deterministic waterfall max diff `5.684e-14` (`tranches[2].z_spread_bps`), analytic & MC RAROC max diff `0.0`, and MC waterfall max diff `7.451e-09` (`tranches[1].oas_price_residual`; `oas_bps` max diff `5.684e-14`).
 
 ### Run Local CI Gate
 
@@ -336,21 +339,22 @@ This repository contains zero `.github/workflows/` files. All verification runs 
 bash scripts/verify.sh
 ```
 
-The gate checks: (1) zero files under `.github/workflows/`, (2) `cargo fmt --all -- --check`, (3) `cargo clippy --workspace --all-targets -- -D warnings`, and (4) `cargo test --workspace --release` (57 tests). To re-run the Python parity comparator:
+The gate checks: (1) zero files under `.github/workflows/`, (2) `cargo fmt --all -- --check`, (3) `cargo clippy --workspace --all-targets -- -D warnings`, and (4) `cargo test --workspace --release`. To re-run the Python vs. Rust parity comparator locally (295 deterministic checks including `parity_bench` + 37 MC checks):
 
 ```bash
 python3 benchmarks/compare_parity.py
 ```
 
-See [`docs/AUDIT_REPORT.md`](docs/AUDIT_REPORT.md) for the full Stage 7 adversarial numerical, econometric, and benchmark-fairness audit (8 defects identified and fixed prior to release).
+See [`docs/AUDIT_REPORT.md`](docs/AUDIT_REPORT.md) for the Stage 7 adversarial numerical, econometric, and benchmark-fairness audit, [`docs/EMPIRICAL_RESULTS.md`](docs/EMPIRICAL_RESULTS.md) for full real-data agency analyses, and [`docs/PHD_GUIDE.md`](docs/PHD_GUIDE.md) for the Monte Carlo size/power study (`examples/phd_replication.rs`).
 
 ---
 
 ## Honest Limitations & Engineering Notes
 
-- **Where Rust wins most vs. where vectorized NumPy competes:** Multi-core Rust outperforms R 4.6.2 by `32.61×` (`m5`), StataNow 19.5 SE by `35.05×` (`mm4`), and vectorized NumPy/SciPy by `5.84×` (`m4`) to `7.89×` (`b2`). At a single thread on `b2` (`975.02 ms`, per `docs/AUDIT_REPORT.md`), Rust is comparable to vectorized NumPy (`926.02 ms`) because NumPy delegates array loops to C/SIMD while the Rust engine executes full per-path Neumaier conservation checks and AR(1) state updates on every path. Adding `std::thread::scope` unlocks `8.31×` scaling with zero lock contention and avoids materializing full $N \times T \times M$ cash-flow tensors in RAM.
-- **Cross-architecture `libm` rounding:** Bit-for-bit reproducibility holds across thread counts on the same ISA/`libm` (`10T == 18T` on ARM64 macOS). Between x86_64 glibc `libm` and Apple ARM64 `libm`, transcendental functions (`exp`, `ln`, `expm1`) differ by ~1 ULP (`1.78e-15` deterministic, `1.79e-16` relative MC PV).
-- **Flat-yield YTW tie-breaking:** For floating-rate tranches priced exactly at par (`1.00`) under a constant index rate (`AA`, `A`, `BBB` in `parity.csv`), theoretical BEY is flat across candidate call dates (`|diff| <= 3.33e-16`). Solvers can select different tied `worst_month` indices while agreeing on `ytw_bey` to machine precision. Non-par tranches (e.g., premium `Senior` at `1.04`, `BB`, `Equity`) identify the exact worst call month uniquely.
+- **Where Rust wins most vs. single-core scaling:** Multi-core Rust outperforms StataNow 19.5 SE on `mm4` by **`47.51×`** (`110.34 ms` vs `5,242.00 ms`) and vectorized NumPy/SciPy by **`8.15×`** (`m4`: `69.80 ms` vs `569.06 ms`) to **`11.60×`** (`b2`: `77.19 ms` vs `895.60 ms`). Even on a single thread on `b2`, Rust (`531.23 ms`) beats vectorized NumPy (`895.60 ms`) by **`1.69×`** while executing full per-path Neumaier conservation checks and AR(1) state updates; adding `std::thread::scope` adds another **`6.88×`** on `b2` (`16T`) and **`10.11×`** on `ms5` (`18T`, `27.63 ms`) with zero lock contention and without materializing full $N \times T \times M$ cash-flow tensors in RAM.
+- **Missing `m5` / R 4.6.2 measurement in current run:** `benchmarks/results.json` (`2026-12-29T17:43:20Z`) recorded `r_rc = -1` (`r_m5 = null`, `rust_m5 = null`) due to a transient `rsync` staging error pushing to `m5`, so R 4.6.2 timings and parity are not claimed for this snapshot.
+- **Cross-architecture `libm` rounding:** Bit-for-bit reproducibility holds across thread counts on the same ISA/`libm` (`10T == 18T` on ARM64 macOS). Between x86_64 glibc `libm` and Apple ARM64 `libm`, transcendental functions (`exp`, `ln`, `expm1`) differ by ~1 ULP (`5.68e-14` deterministic Z-spread, `7.45e-09` OAS price residual).
+- **Flat-yield YTW tie-breaking:** For floating-rate tranches priced exactly at par (`1.00`) under a constant index rate (`AAA`, `AA`, `A`, `BBB` in `parity.csv`), theoretical BEY is flat across candidate call dates (`|diff| <= 3.33e-16`). Solvers can select different tied `worst_month` indices while agreeing on `ytw_bey` to machine precision. Non-par tranches (e.g., premium `Senior` at `1.04`, `BB`, `Equity`) identify the exact worst call month uniquely.
 - **Independent PRNG streams across languages:** Rust (`Xoshiro256++`), NumPy (`PCG64`), R (`Mersenne-Twister`), and Stata (`kiss32`/`mt64`) do not share a cross-language uniform stream; Monte Carlo outputs are therefore validated statistically via z-scores against combined MC standard errors rather than bitwise equality.
 - **Domain boundaries:** The Basel II/III IRB maturity-adjustment denominator $1 - 1.5\,b(\text{PD})$ crosses zero at $\text{PD} \approx 2.927 \times 10^{-6}$ (guarded explicitly with `LoanpriceError::NumericalInstability`; well below the Basel `3e-4` PD floor). CIR short-rate simulation uses full-truncation Euler when the Feller condition $2\kappa\theta < \sigma^2$ is violated.
 - **License:** MIT ([`LICENSE`](LICENSE)).
@@ -366,6 +370,9 @@ loanprice-rs/
 │   ├── loanprice-core/         # Zero-dependency core library (std only, #![forbid(unsafe_code)])
 │   │   └── src/                # error, rng, linalg, io, collateral, waterfall, curve, analytics, stochastic, raroc
 │   └── loanprice-cli/          # Zero-dependency CLI depending solely on loanprice-core
+├── examples/
+│   ├── phd_replication.rs      # Monte Carlo size/power study & policy counterfactuals
+│   └── real_data_analysis.py   # Empirical replication across Z.1, UST CMT, and FDIC Call Reports
 ├── wrappers/
 │   ├── python/loanprice_py.py  # Zero-extra-crate Python + NumPy wrapper with doctests & example
 │   ├── r/loanprice.R           # R wrapper (`data.table::fwrite` + base-R JSON parser -> tidy data.frame/list)
@@ -374,6 +381,8 @@ loanprice-rs/
 ├── docs/
 │   ├── MATH_SPEC.md            # Complete mathematical specification & citations
 │   ├── DATA_PROVENANCE.md      # Agency sources, row counts & coverage for $REAL_DATA_DIR
+│   ├── EMPIRICAL_RESULTS.md    # Real-data empirical findings (Z.1, UST CMT, FDIC)
+│   ├── PHD_GUIDE.md            # PhD econometrics & banking research replication guide
 │   └── AUDIT_REPORT.md         # Stage 7 adversarial audit & fairness verification
 └── scripts/verify.sh           # Local CI gate (no .github/workflows/)
 ```

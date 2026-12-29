@@ -213,6 +213,8 @@ fn cli_estimate_parity_and_bench_on_benchmark_fixtures() {
         assert!(bench_out.contains("\"cold_ms\""));
         assert!(bench_out.contains("\"warm_runs_ms\""));
         assert!(bench_out.contains("\"median_ms\""));
+        assert!(bench_out.contains("\"scale_ms_median\""));
+        assert!(bench_out.contains("\"threads_scaling\""));
         assert!(bench_out.contains("\"paths_per_sec\""));
         assert!(bench_file.is_file());
 

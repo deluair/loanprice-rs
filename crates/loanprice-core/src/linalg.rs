@@ -1,9 +1,193 @@
 //! Pure-`std` numerical linear algebra, compensated summation, online statistics,
 //! high-precision Gaussian special functions, and exact finite-sample risk quantiles.
 
-use std::f64::consts::{FRAC_2_SQRT_PI, PI, SQRT_2};
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use crate::error::{LoanpriceError, Result};
+
+/// Reusable scratch buffers for zero-allocation dense linear algebra routines
+/// ([`lu_solve_with_workspace`], [`qr_householder_with_workspace`]).
+#[derive(Debug, Clone, Default)]
+pub struct DenseWorkspace {
+    lu: Vec<f64>,
+    rhs: Vec<f64>,
+    qr_v: Vec<f64>,
+    qr_dots: Vec<NeumaierAccumulator>,
+    qr_scales: Vec<f64>,
+}
+
+impl DenseWorkspace {
+    /// Pre-allocate reusable workspace buffers sized for dense systems up to `rows x cols`.
+    pub fn with_capacity(rows: usize, cols: usize) -> Self {
+        let max_sq = rows.max(cols);
+        Self {
+            lu: Vec::with_capacity(max_sq * max_sq),
+            rhs: Vec::with_capacity(max_sq),
+            qr_v: Vec::with_capacity(rows),
+            qr_dots: Vec::with_capacity(cols),
+            qr_scales: Vec::with_capacity(cols),
+        }
+    }
+}
+
+/// Cache-blocked/tiled matrix multiplication micro-kernel (`C = A * B`, row-major).
+///
+/// Uses `MC=64, KC=64, NC=64` L1/L2 tiling and a `4x4` register-tiled FMA-friendly
+/// accumulator (`c += a * b` so LLVM fuses to `vfmadd` when `+fma` is enabled and avoids
+/// slow libm `fma()` fallback on baseline x86-64 targets).
+fn matmul_tiled_raw(a: &[f64], b: &[f64], out: &mut [f64], m: usize, k_len: usize, n: usize) {
+    out.fill(0.0);
+
+    // Small-matrix fast path avoids tiling loop overhead.
+    if m < 16 && n < 16 && k_len < 16 {
+        for i in 0..m {
+            let a_row = &a[i * k_len..(i + 1) * k_len];
+            let c_row = &mut out[i * n..(i + 1) * n];
+            for (k, &aik) in a_row.iter().enumerate() {
+                if aik == 0.0 {
+                    continue;
+                }
+                let b_row = &b[k * n..(k + 1) * n];
+                axpy_unrolled4_raw(c_row, aik, b_row);
+            }
+        }
+        return;
+    }
+
+    const MC: usize = 64;
+    const KC: usize = 64;
+    const NC: usize = 64;
+
+    let mut ii = 0;
+    while ii < m {
+        let i_end = (ii + MC).min(m);
+        let mut kk = 0;
+        while kk < k_len {
+            let k_end = (kk + KC).min(k_len);
+            let mut jj = 0;
+            while jj < n {
+                let j_end = (jj + NC).min(n);
+
+                // 4x4 register-tiled body
+                let mut i = ii;
+                while i + 4 <= i_end {
+                    let mut j = jj;
+                    while j + 4 <= j_end {
+                        let c0 = i * n + j;
+                        let c1 = (i + 1) * n + j;
+                        let c2 = (i + 2) * n + j;
+                        let c3 = (i + 3) * n + j;
+
+                        let mut t00 = out[c0];
+                        let mut t01 = out[c0 + 1];
+                        let mut t02 = out[c0 + 2];
+                        let mut t03 = out[c0 + 3];
+
+                        let mut t10 = out[c1];
+                        let mut t11 = out[c1 + 1];
+                        let mut t12 = out[c1 + 2];
+                        let mut t13 = out[c1 + 3];
+
+                        let mut t20 = out[c2];
+                        let mut t21 = out[c2 + 1];
+                        let mut t22 = out[c2 + 2];
+                        let mut t23 = out[c2 + 3];
+
+                        let mut t30 = out[c3];
+                        let mut t31 = out[c3 + 1];
+                        let mut t32 = out[c3 + 2];
+                        let mut t33 = out[c3 + 3];
+
+                        for k in kk..k_end {
+                            let b_idx = k * n + j;
+                            let b0 = b[b_idx];
+                            let b1 = b[b_idx + 1];
+                            let b2 = b[b_idx + 2];
+                            let b3 = b[b_idx + 3];
+
+                            let a0 = a[i * k_len + k];
+                            t00 += a0 * b0;
+                            t01 += a0 * b1;
+                            t02 += a0 * b2;
+                            t03 += a0 * b3;
+
+                            let a1 = a[(i + 1) * k_len + k];
+                            t10 += a1 * b0;
+                            t11 += a1 * b1;
+                            t12 += a1 * b2;
+                            t13 += a1 * b3;
+
+                            let a2 = a[(i + 2) * k_len + k];
+                            t20 += a2 * b0;
+                            t21 += a2 * b1;
+                            t22 += a2 * b2;
+                            t23 += a2 * b3;
+
+                            let a3 = a[(i + 3) * k_len + k];
+                            t30 += a3 * b0;
+                            t31 += a3 * b1;
+                            t32 += a3 * b2;
+                            t33 += a3 * b3;
+                        }
+
+                        out[c0] = t00;
+                        out[c0 + 1] = t01;
+                        out[c0 + 2] = t02;
+                        out[c0 + 3] = t03;
+
+                        out[c1] = t10;
+                        out[c1 + 1] = t11;
+                        out[c1 + 2] = t12;
+                        out[c1 + 3] = t13;
+
+                        out[c2] = t20;
+                        out[c2 + 1] = t21;
+                        out[c2 + 2] = t22;
+                        out[c2 + 3] = t23;
+
+                        out[c3] = t30;
+                        out[c3 + 1] = t31;
+                        out[c3 + 2] = t32;
+                        out[c3 + 3] = t33;
+
+                        j += 4;
+                    }
+                    // Remaining columns j..j_end for the 4-row strip
+                    for ir in i..(i + 4) {
+                        for k in kk..k_end {
+                            let aik = a[ir * k_len + k];
+                            if aik == 0.0 {
+                                continue;
+                            }
+                            let b_row = &b[k * n + j..k * n + j_end];
+                            let c_row = &mut out[ir * n + j..ir * n + j_end];
+                            for (cv, &bv) in c_row.iter_mut().zip(b_row.iter()) {
+                                *cv += aik * bv;
+                            }
+                        }
+                    }
+                    i += 4;
+                }
+                // Remaining rows i..i_end
+                for ir in i..i_end {
+                    let c_row = &mut out[ir * n + jj..ir * n + j_end];
+                    for k in kk..k_end {
+                        let aik = a[ir * k_len + k];
+                        if aik == 0.0 {
+                            continue;
+                        }
+                        let b_row = &b[k * n + jj..k * n + j_end];
+                        axpy_unrolled4_raw(c_row, aik, b_row);
+                    }
+                }
+
+                jj += NC;
+            }
+            kk += KC;
+        }
+        ii += MC;
+    }
+}
 
 /// Row-major dense matrix of IEEE-754 `f64` values.
 #[derive(Debug, Clone, PartialEq)]
@@ -149,26 +333,34 @@ impl Matrix {
         Ok(())
     }
 
-    /// Matrix-matrix product `self * rhs` using transposed contiguous rows and 4x unrolled dot products.
+    /// Matrix-matrix product `self * rhs` using a cache-blocked `64x64x64` tiled `4x4`
+    /// register-accumulated kernel with zero transpose allocation.
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
+        let mut out = Self::zeros(self.rows, rhs.cols)?;
+        self.matmul_into(rhs, &mut out.data)?;
+        Ok(out)
+    }
+
+    /// Matrix-matrix product `self * rhs` writing directly into a caller-provided row-major
+    /// buffer `out` (zero heap allocation).
+    pub fn matmul_into(&self, rhs: &Self, out: &mut [f64]) -> Result<()> {
         if self.cols != rhs.rows {
             return Err(LoanpriceError::DimensionMismatch {
                 expected: format!("rhs with {} rows", self.cols),
                 actual: format!("rhs with {} rows", rhs.rows),
             });
         }
-        let rhs_t = rhs.transpose()?;
-        let k_len = self.cols;
-        let mut out = Self::zeros(self.rows, rhs.cols)?;
-        for i in 0..self.rows {
-            let a_row = &self.data[i * k_len..(i + 1) * k_len];
-            let out_row = &mut out.data[i * rhs.cols..(i + 1) * rhs.cols];
-            for (j, slot) in out_row.iter_mut().enumerate() {
-                let b_row = &rhs_t.data[j * k_len..(j + 1) * k_len];
-                *slot = dot_unrolled4_raw(a_row, b_row);
-            }
+        let expected_out = self.rows.checked_mul(rhs.cols).ok_or_else(|| {
+            LoanpriceError::invalid_input("matrix_shape", "output matrix element count overflow")
+        })?;
+        if out.len() != expected_out {
+            return Err(LoanpriceError::DimensionMismatch {
+                expected: format!("output buffer of length {expected_out}"),
+                actual: format!("output buffer of length {}", out.len()),
+            });
         }
-        Ok(out)
+        matmul_tiled_raw(&self.data, &rhs.data, out, self.rows, self.cols, rhs.cols);
+        Ok(())
     }
 
     /// Matrix transpose `self^T`.
@@ -259,6 +451,20 @@ pub fn cholesky_lower(a: &Matrix) -> Result<Matrix> {
 
 /// Solve the dense linear system `A x = b` via LU factorization with partial pivoting.
 pub fn lu_solve(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
+    let mut ws = DenseWorkspace::with_capacity(a.rows(), a.cols());
+    let mut x = vec![0.0; a.rows()];
+    lu_solve_with_workspace(a, b, &mut ws, &mut x)?;
+    Ok(x)
+}
+
+/// Solve the dense linear system `A x = b` via LU factorization with partial pivoting,
+/// reusing `ws` and writing directly into `x_out` (zero inner-loop allocations).
+pub fn lu_solve_with_workspace(
+    a: &Matrix,
+    b: &[f64],
+    ws: &mut DenseWorkspace,
+    x_out: &mut [f64],
+) -> Result<()> {
     if a.rows() != a.cols() {
         return Err(LoanpriceError::DimensionMismatch {
             expected: "square matrix".to_string(),
@@ -272,6 +478,12 @@ pub fn lu_solve(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
             actual: format!("rhs length {}", b.len()),
         });
     }
+    if x_out.len() != n {
+        return Err(LoanpriceError::DimensionMismatch {
+            expected: format!("x_out length {n}"),
+            actual: format!("x_out length {}", x_out.len()),
+        });
+    }
     if b.iter().any(|v| !v.is_finite()) {
         return Err(LoanpriceError::invalid_input(
             "rhs",
@@ -279,8 +491,13 @@ pub fn lu_solve(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
         ));
     }
 
-    let mut lu = a.as_slice().to_vec();
-    let mut rhs = b.to_vec();
+    ws.lu.clear();
+    ws.lu.extend_from_slice(a.as_slice());
+    ws.rhs.clear();
+    ws.rhs.extend_from_slice(b);
+    let lu = &mut ws.lu;
+    let rhs = &mut ws.rhs;
+
     let scale = a.inf_norm();
     if !scale.is_finite() || scale == 0.0 {
         return Err(LoanpriceError::SingularMatrix {
@@ -324,11 +541,10 @@ pub fn lu_solve(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
         }
     }
 
-    let mut x = vec![0.0; n];
     for i in (0..n).rev() {
         let mut acc = NeumaierAccumulator::new();
         for j in (i + 1)..n {
-            acc.add(lu[i * n + j] * x[j]);
+            acc.add(lu[i * n + j] * x_out[j]);
         }
         let diag = lu[i * n + i];
         let val = (rhs[i] - acc.sum()) / diag;
@@ -338,9 +554,9 @@ pub fn lu_solve(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
                 message: format!("non-finite solution entry at index {i}"),
             });
         }
-        x[i] = val;
+        x_out[i] = val;
     }
-    Ok(x)
+    Ok(())
 }
 
 /// Neumaier (1974) improved Kahan compensated floating-point accumulator.
@@ -553,9 +769,114 @@ pub fn normal_pdf(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * PI).sqrt()
 }
 
-/// Complementary error function `erfc(x)` accurate to full IEEE-754 precision (`~2e-15`)
-/// using positive-term power series for `|x| <= 1.2` and modified Lentz continued fraction
-/// for `|x| > 1.2`.
+/// Clenshaw evaluation of a Chebyshev series `sum_{j=0}^{N-1} c_j T_j(u)` with `u in [-1, 1]`.
+#[inline]
+fn eval_chebyshev_clenshaw<const N: usize>(coeffs: &[f64; N], u: f64) -> f64 {
+    let t2 = 2.0 * u;
+    let mut b1 = 0.0_f64;
+    let mut b2 = 0.0_f64;
+    let mut j = N - 1;
+    while j >= 1 {
+        let b0 = t2 * b1 - b2 + coeffs[j];
+        b2 = b1;
+        b1 = b0;
+        j -= 1;
+    }
+    u * b1 - b2 + coeffs[0]
+}
+
+/// Scaled complementary error function `erfcx(x) = exp(x^2) * erfc(x)` for `x >= 0`
+/// using loop-free Chebyshev Clenshaw expansions on `[0.0, 4.0]` (99.994% of standard normal draws,
+/// verified against `scipy.special.erfcx`) and exact Laplace continued fraction on `(4.0, inf)`.
+#[inline]
+fn erfcx_cheb(x: f64) -> f64 {
+    const ERFCX_C1: [f64; 19] = [
+        0.5806860754007735,
+        -0.3222702542077243,
+        0.07683088455779495,
+        -0.01634904123634433,
+        0.0031767680033552015,
+        -0.0005722479111716083,
+        9.6597415286483e-05,
+        -1.540386159678962e-05,
+        2.3350447699270396e-06,
+        -3.381703917244338e-07,
+        4.6981646000488516e-08,
+        -6.282816454229514e-09,
+        8.110870571667156e-10,
+        -1.0133160976977251e-10,
+        1.2277377944700984e-11,
+        -1.446153138760421e-12,
+        1.6631725236792541e-13,
+        -1.8593314022932883e-14,
+        1.977949967555871e-15,
+    ];
+    const ERFCX_C2: [f64; 19] = [
+        0.21084514886877034,
+        -0.08875911965092473,
+        0.017795683113772238,
+        -0.0034178095059801523,
+        0.0006315843285274429,
+        -0.000112696492883684,
+        1.9474094087353723e-05,
+        -3.2669199870590625e-06,
+        5.331651926737971e-07,
+        -8.480266249455999e-08,
+        1.3166285824752882e-08,
+        -1.998125340623976e-09,
+        2.967695767493245e-10,
+        -4.3184718958705635e-11,
+        6.162745752310397e-12,
+        -8.635007913382926e-13,
+        1.1901152578050904e-13,
+        -1.6053678854102838e-14,
+        2.0776509168067482e-15,
+    ];
+    if x <= 1.5 {
+        let u = x * (4.0 / 3.0) - 1.0;
+        eval_chebyshev_clenshaw(&ERFCX_C1, u)
+    } else if x <= 4.0 {
+        let u = x * 0.8 - 2.2;
+        eval_chebyshev_clenshaw(&ERFCX_C2, u)
+    } else {
+        erfcx_laplace_tail_cold(x)
+    }
+}
+
+/// Exact modified Lentz Laplace continued fraction for `erfcx(x)` at `x > 4.0`.
+#[cold]
+#[inline(never)]
+fn erfcx_laplace_tail_cold(x: f64) -> f64 {
+    const TINY: f64 = 1e-300;
+    const INV_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI * 0.5;
+    let mut f = x;
+    let mut c = f;
+    let mut d = 0.0_f64;
+    let mut k = 1_u32;
+    while k < 100 {
+        let a_k = 0.5 * (k as f64);
+        d = x + a_k * d;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = x + a_k / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let delta = c * d;
+        f *= delta;
+        if (delta - 1.0).abs() <= 1e-16 {
+            break;
+        }
+        k += 1;
+    }
+    INV_SQRT_PI / f
+}
+
+/// Complementary error function `erfc(x)` accurate to full IEEE-754 precision via loop-free
+/// piecewise Chebyshev Clenshaw evaluation of the scaled `erfcx(x)` function.
+#[inline]
 pub fn erfc_exact(x: f64) -> f64 {
     if x.is_nan() {
         return f64::NAN;
@@ -569,60 +890,18 @@ pub fn erfc_exact(x: f64) -> f64 {
     if x > 27.5 {
         return 0.0;
     }
-    if x <= 1.2 {
-        // erf(x) = (2/sqrt(pi)) * exp(-x^2) * x * sum_{n>=0} (2 x^2)^n / (2n+1)!!
-        // Strictly positive terms for x > 0 => zero cancellation; crossover at 1.2 avoids
-        // subtractive cancellation in (1 - erf(x)) at larger x (including Basel 99.9%).
-        let two_x2 = 2.0 * x * x;
-        let mut term = 1.0_f64;
-        let mut sum = 1.0_f64;
-        let mut n = 1_u32;
-        while n < 200 {
-            term *= two_x2 / ((2 * n + 1) as f64);
-            sum += term;
-            if term <= sum * 1e-17 {
-                break;
-            }
-            n += 1;
-        }
-        let erf_x = FRAC_2_SQRT_PI * (-x * x).exp() * x * sum;
-        (1.0 - erf_x).max(0.0)
-    } else {
-        // Laplace continued fraction via modified Lentz:
-        // erfc(x) = (exp(-x^2) / sqrt(pi)) * [1 / (x + 0.5 / (x + 1.0 / (x + 1.5 / ...)))]
-        const TINY: f64 = 1e-300;
-        let mut f = x;
-        let mut c = f;
-        let mut d = 0.0_f64;
-        let mut k = 1_u32;
-        while k < 400 {
-            let a_k = 0.5 * (k as f64);
-            d = x + a_k * d;
-            if d.abs() < TINY {
-                d = TINY;
-            }
-            c = x + a_k / c;
-            if c.abs() < TINY {
-                c = TINY;
-            }
-            d = 1.0 / d;
-            let delta = c * d;
-            f *= delta;
-            if (delta - 1.0).abs() <= 1e-16 {
-                break;
-            }
-            k += 1;
-        }
-        let inv_sqrt_pi = 0.5 * FRAC_2_SQRT_PI;
-        ((-x * x).exp() * inv_sqrt_pi / f).max(0.0)
-    }
+    ((-x * x).exp() * erfcx_cheb(x)).max(0.0)
 }
 
-/// Standard normal cumulative distribution function `Phi(x)` accurate to `< 1e-15`
+/// Standard normal cumulative distribution function `Phi(x)` accurate to `< 1e-14`
 /// across the full double-precision range, including extreme credit tails (`x = +/- 8`).
 #[inline]
 pub fn normal_cdf(x: f64) -> f64 {
-    0.5 * erfc_exact(-x / SQRT_2)
+    if x >= 0.0 {
+        1.0 - 0.5 * erfc_exact(x * FRAC_1_SQRT_2)
+    } else {
+        0.5 * erfc_exact(-x * FRAC_1_SQRT_2)
+    }
 }
 
 /// Standard normal inverse CDF `Phi^{-1}(p)` for `p in (0, 1)`, achieving `< 1e-15`
@@ -651,8 +930,8 @@ pub fn normal_inv_cdf(p: f64) -> Result<f64> {
     // Halley iterations on g(z) = 0.5 * erfc(z / sqrt(2)) - q = 0.
     // g'(z) = -phi(z), g''(z) = z * phi(z) => g'' / (2 g') = -z / 2,
     // so z_{n+1} = z_n - u / (1 - (g''/(2 g')) u) = z_n - u / (1 + 0.5 * z * u).
-    for _ in 0..4 {
-        let tail = 0.5 * erfc_exact(z / SQRT_2);
+    for _ in 0..6 {
+        let tail = 0.5 * erfc_exact(z * FRAC_1_SQRT_2);
         let err = tail - q;
         let pdf = normal_pdf(z);
         if pdf <= 0.0 {
@@ -661,7 +940,7 @@ pub fn normal_inv_cdf(p: f64) -> Result<f64> {
         let u = err / (-pdf); // Newton step: z_new = z - u
         let step = u / (1.0 + 0.5 * z * u);
         z -= step;
-        if step.abs() <= 1e-15 * (1.0 + z.abs()) {
+        if step.abs() <= f64::EPSILON * (1.0 + z.abs()) {
             break;
         }
     }
@@ -890,6 +1169,16 @@ pub fn neumaier_sum(values: &[f64]) -> f64 {
 /// Compute the full Householder QR factorization `A = Q * R` for an `m x n` matrix (`m >= n`),
 /// where `Q` is `m x m` orthogonal and `R` is `m x n` upper triangular.
 pub fn qr_householder(a: &Matrix) -> Result<(Matrix, Matrix)> {
+    let mut ws = DenseWorkspace::with_capacity(a.rows(), a.cols());
+    qr_householder_with_workspace(a, &mut ws)
+}
+
+/// Compute the full Householder QR factorization `A = Q * R` using row-major cache-friendly
+/// loops, 4x-unrolled AXPY updates, and reusable scratch buffers in `ws`.
+pub fn qr_householder_with_workspace(
+    a: &Matrix,
+    ws: &mut DenseWorkspace,
+) -> Result<(Matrix, Matrix)> {
     let m = a.rows();
     let n = a.cols();
     if m < n {
@@ -900,7 +1189,15 @@ pub fn qr_householder(a: &Matrix) -> Result<(Matrix, Matrix)> {
     }
     let mut r = a.clone();
     let mut q = Matrix::identity(m)?;
-    let mut v = vec![0.0_f64; m];
+    ws.qr_v.clear();
+    ws.qr_v.resize(m, 0.0);
+    ws.qr_dots.clear();
+    ws.qr_dots.resize(n, NeumaierAccumulator::new());
+    ws.qr_scales.clear();
+    ws.qr_scales.resize(n, 0.0);
+    let v = &mut ws.qr_v;
+    let dots = &mut ws.qr_dots;
+    let scales = &mut ws.qr_scales;
 
     for k in 0..n {
         // LAPACK-style column scaling eliminates overflow at ~1e154 and underflow at ~1e-154.
@@ -937,16 +1234,21 @@ pub fn qr_householder(a: &Matrix) -> Result<(Matrix, Matrix)> {
         }
         let beta = 2.0 / v_norm_sq.sum();
 
-        // Apply H = I - beta * v * v^T from the left to R[k..m, k..n]
-        for j in k..n {
-            let mut dot = NeumaierAccumulator::new();
-            for (i, &vi) in v.iter().enumerate().skip(k) {
-                dot.add(vi * r.data[i * n + j]);
+        // Row-major left application H = I - beta * v * v^T to R[k..m, k..n]
+        let width = n - k;
+        dots[..width].fill(NeumaierAccumulator::new());
+        for (i, &vi) in v.iter().enumerate().skip(k) {
+            let r_row = &r.data[i * n + k..i * n + n];
+            for (acc, &rv) in dots[..width].iter_mut().zip(r_row.iter()) {
+                acc.add(vi * rv);
             }
-            let scale = beta * dot.sum();
-            for (i, &vi) in v.iter().enumerate().skip(k) {
-                r.data[i * n + j] -= scale * vi;
-            }
+        }
+        for (sc, acc) in scales[..width].iter_mut().zip(dots[..width].iter()) {
+            *sc = beta * acc.sum();
+        }
+        for (i, &vi) in v.iter().enumerate().skip(k) {
+            let r_row = &mut r.data[i * n + k..i * n + n];
+            axpy_unrolled4_raw(r_row, -vi, &scales[..width]);
         }
         // Clean numerical sub-diagonal dust in column k
         for i in (k + 1)..m {

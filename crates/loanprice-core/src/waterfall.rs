@@ -475,8 +475,63 @@ impl WaterfallPrecomputed {
     }
 }
 
-/// Thread-local reusable flat buffers for zero-allocation Monte Carlo waterfall execution.
+/// Cache-line-packed per-tranche state for fused zero-allocation Monte Carlo stepping.
+#[derive(Debug, Clone, Copy)]
+struct TrancheMcState {
+    init_bal: f64,
+    cur_bal: f64,
+    cum_prin_paid: NeumaierAccumulator,
+    cur_pik: f64,
+    monthly_coupon: f64,
+    int_paid: f64,
+    pik_paid: f64,
+    unpaid_senior_int: f64,
+    reg_prin_paid: f64,
+    div_prin_paid: f64,
+    turbo_prin_paid: f64,
+    pv_acc: NeumaierAccumulator,
+    wal_w_acc: NeumaierAccumulator,
+    wal_t_acc: NeumaierAccumulator,
+    coupon: TrancheCoupon,
+    deferrable: bool,
+}
+
+impl TrancheMcState {
+    fn from_spec(spec: &TrancheSpec) -> Self {
+        Self {
+            init_bal: spec.initial_balance,
+            cur_bal: spec.initial_balance,
+            cum_prin_paid: NeumaierAccumulator::new(),
+            cur_pik: 0.0,
+            monthly_coupon: 0.0,
+            int_paid: 0.0,
+            pik_paid: 0.0,
+            unpaid_senior_int: 0.0,
+            reg_prin_paid: 0.0,
+            div_prin_paid: 0.0,
+            turbo_prin_paid: 0.0,
+            pv_acc: NeumaierAccumulator::new(),
+            wal_w_acc: NeumaierAccumulator::new(),
+            wal_t_acc: NeumaierAccumulator::new(),
+            coupon: spec.coupon,
+            deferrable: spec.deferrable,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.cur_bal = self.init_bal;
+        self.cum_prin_paid = NeumaierAccumulator::new();
+        self.cur_pik = 0.0;
+        self.pv_acc = NeumaierAccumulator::new();
+        self.wal_w_acc = NeumaierAccumulator::new();
+        self.wal_t_acc = NeumaierAccumulator::new();
+    }
+}
+
+/// Thread-local reusable flat buffers for zero-allocation Monte Carlo and deterministic waterfall execution.
 pub(crate) struct WaterfallWorkspace {
+    mc_state: Vec<TrancheMcState>,
     cur_bal: Vec<f64>,
     cum_prin_paid: Vec<NeumaierAccumulator>,
     cur_pik: Vec<f64>,
@@ -493,15 +548,14 @@ pub(crate) struct WaterfallWorkspace {
     div_prin_paid: Vec<f64>,
     turbo_prin_paid: Vec<f64>,
     breach_counts: Vec<u32>,
-    pv_accs: Vec<NeumaierAccumulator>,
-    wal_weighted_accs: Vec<NeumaierAccumulator>,
-    wal_total_accs: Vec<NeumaierAccumulator>,
+    reserve_bal: f64,
 }
 
 impl WaterfallWorkspace {
     pub(crate) fn new(pre: &WaterfallPrecomputed) -> Self {
         let m = pre.m;
         Self {
+            mc_state: Vec::new(),
             cur_bal: vec![0.0_f64; m],
             cum_prin_paid: vec![NeumaierAccumulator::new(); m],
             cur_pik: vec![0.0_f64; m],
@@ -518,62 +572,507 @@ impl WaterfallWorkspace {
             div_prin_paid: vec![0.0_f64; m],
             turbo_prin_paid: vec![0.0_f64; m],
             breach_counts: vec![0_u32; pre.num_tests],
-            pv_accs: vec![NeumaierAccumulator::new(); m],
-            wal_weighted_accs: vec![NeumaierAccumulator::new(); m],
-            wal_total_accs: vec![NeumaierAccumulator::new(); m],
+            reserve_bal: 0.0,
         }
     }
 
-    /// Execute one stochastic path waterfall in-place with zero heap allocations,
-    /// streaming exact discounted cash flows, WAL, and losses directly into flat buffers.
+    pub(crate) fn new_for_mc(deal: &DealSpec, pre: &WaterfallPrecomputed) -> Self {
+        let mc_state = deal
+            .tranches
+            .iter()
+            .map(TrancheMcState::from_spec)
+            .collect();
+        Self {
+            mc_state,
+            cur_bal: Vec::new(),
+            cum_prin_paid: Vec::new(),
+            cur_pik: Vec::new(),
+            beg_bal: Vec::new(),
+            beg_pik: Vec::new(),
+            annual_coupons: Vec::new(),
+            monthly_coupons: Vec::new(),
+            int_due: Vec::new(),
+            int_paid: Vec::new(),
+            pik_cap: Vec::new(),
+            pik_paid: Vec::new(),
+            unpaid_senior_int: Vec::new(),
+            reg_prin_paid: Vec::new(),
+            div_prin_paid: Vec::new(),
+            turbo_prin_paid: Vec::new(),
+            breach_counts: vec![0_u32; pre.num_tests],
+            reserve_bal: 0.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset_mc_path(&mut self, deal: &DealSpec) {
+        for ts in &mut self.mc_state {
+            ts.reset();
+        }
+        self.breach_counts.fill(0);
+        self.reserve_bal = deal.reserve.map_or(0.0, |r| r.initial_balance);
+    }
+
+    /// Execute one fused Monte Carlo waterfall period in-place with zero allocations and zero `memset` calls.
+    ///
+    /// Accumulates mean discounted cash flows into L1-resident `[p_idx * m + j]` `f64` layout.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_mc_path_into(
+    #[inline]
+    pub(crate) fn step_mc_period(
         &mut self,
         deal: &DealSpec,
         pre: &WaterfallPrecomputed,
-        collateral_periods: &[CollateralPeriodCashFlow],
-        index_rates: &[f64],
-        discount_factors: &[f64],
-        horizon_len: usize,
-        pv_out: &mut [f64],
-        wal_out: &mut [f64],
-        loss_out: &mut [f64],
-        disc_cf_sums_flat: &mut [NeumaierAccumulator],
-        trigger_breach_counts: &mut [usize],
+        p: crate::collateral::CollateralPeriodValues,
+        period: u32,
+        p_idx: usize,
+        idx_rate: f64,
+        df: f64,
+        is_last_period: bool,
+        disc_cf_sums_flat: &mut [f64],
     ) -> Result<()> {
         let m = pre.m;
         let num_rated = pre.num_rated;
         let equity_idx = pre.equity_idx;
-        let num_tests = pre.num_tests;
+        let inv_12 = 1.0 / 12.0;
 
-        self.cur_bal.copy_from_slice(&pre.init_bal);
+        let cf_row_base = p_idx * m;
+        let cf_row = &mut disc_cf_sums_flat[cf_row_base..cf_row_base + m];
+        let ts = &mut self.mc_state[..m];
+
+        let mut any_div = false;
+        let mut any_turbo = false;
+        let mut any_senior_shortfall = false;
+        let mut any_pik_active = false;
+
+        for st in ts.iter_mut() {
+            st.int_paid = 0.0;
+            st.pik_paid = 0.0;
+            st.reg_prin_paid = 0.0;
+            st.monthly_coupon = tranche_annual_coupon_from_rate(st.coupon, idx_rate) * inv_12;
+        }
+
+        let mut i_rem_acc = NeumaierAccumulator::new();
+        i_rem_acc.add(p.gross_interest);
+        let mut reserve_draw = 0.0_f64;
+        let mut reserve_deposit = 0.0_f64;
+
+        let reserve_target = match deal.reserve {
+            Some(r) => {
+                if is_last_period || p.ending_balance <= 1e-12 {
+                    0.0
+                } else {
+                    r.target_balance
+                        .max(r.target_factor_of_collateral * p.ending_balance)
+                }
+            }
+            None => 0.0,
+        };
+
+        if deal.reserve.is_some() && self.reserve_bal > reserve_target {
+            let release = self.reserve_bal - reserve_target;
+            self.reserve_bal -= release;
+            reserve_draw += release;
+            i_rem_acc.add(release);
+        }
+
+        let total_fees_due = p.trustee_fee + p.servicing_fee;
+        let i_cur = i_rem_acc.sum().max(0.0);
+        if i_cur < total_fees_due && self.reserve_bal > 0.0 {
+            let draw = (total_fees_due - i_cur).min(self.reserve_bal);
+            self.reserve_bal -= draw;
+            reserve_draw += draw;
+            i_rem_acc.add(draw);
+        }
+        let admin_paid = i_rem_acc.sum().max(0.0).min(p.trustee_fee);
+        i_rem_acc.add(-admin_paid);
+        let serv_paid = i_rem_acc.sum().max(0.0).min(p.servicing_fee);
+        i_rem_acc.add(-serv_paid);
+        let mut fees_paid = admin_paid + serv_paid;
+        let mut unpaid_fee = (total_fees_due - fees_paid).max(0.0);
+
+        let mut any_test_breached = false;
+        let oc_base_num = p.ending_balance + p.total_principal_proceeds;
+        let ic_num = (p.gross_interest - p.servicing_fee - p.trustee_fee).max(0.0);
+
+        for j in 0..num_rated {
+            let (deferrable, beg_pik_j, carrying_beg, mc_j) = {
+                let st = &ts[j];
+                (
+                    st.deferrable,
+                    st.cur_pik,
+                    st.cur_bal + st.cur_pik,
+                    st.monthly_coupon,
+                )
+            };
+            if beg_pik_j > 0.0 {
+                any_pik_active = true;
+            }
+            let due_j = carrying_beg * mc_j;
+
+            let i_now = i_rem_acc.sum().max(0.0);
+            if !deferrable && i_now < due_j && self.reserve_bal > 0.0 {
+                let draw = (due_j - i_now).min(self.reserve_bal);
+                self.reserve_bal -= draw;
+                reserve_draw += draw;
+                i_rem_acc.add(draw);
+            }
+            let paid = i_rem_acc.sum().max(0.0).min(due_j);
+            i_rem_acc.add(-paid);
+            ts[j].int_paid += paid;
+
+            let shortfall = (due_j - paid).max(0.0);
+            if shortfall > 0.0 {
+                if deferrable {
+                    ts[j].cur_pik += shortfall;
+                    any_pik_active = true;
+                } else {
+                    if !any_senior_shortfall {
+                        for st in ts.iter_mut() {
+                            st.unpaid_senior_int = 0.0;
+                        }
+                        any_senior_shortfall = true;
+                    }
+                    ts[j].unpaid_senior_int += shortfall;
+                }
+            }
+
+            if deferrable && beg_pik_j > 0.0 {
+                let i_after_int = i_rem_acc.sum().max(0.0);
+                if i_after_int > 0.0 {
+                    let st = &mut ts[j];
+                    let cure_pik = i_after_int.min(beg_pik_j).min(st.cur_pik);
+                    i_rem_acc.add(-cure_pik);
+                    st.cur_pik -= cure_pik;
+                    st.pik_paid += cure_pik;
+                }
+            }
+
+            for &test_idx in pre.tests_for_tranche(j) {
+                let test = &deal.coverage_tests[test_idx];
+                match test.test_type {
+                    CoverageTestType::Overcollateralization => {
+                        let numerator = oc_base_num
+                            + test.defaulted_collateral_haircut * p.pipeline_expected_recovery;
+                        let mut den_acc = NeumaierAccumulator::new();
+                        for st in &ts[..=j] {
+                            den_acc.add(st.cur_bal + st.cur_pik);
+                        }
+                        let denominator = den_acc.sum();
+                        if denominator > 1e-15 && (numerator / denominator) < test.trigger_ratio {
+                            if !any_div {
+                                for st in ts.iter_mut() {
+                                    st.div_prin_paid = 0.0;
+                                }
+                                any_div = true;
+                            }
+                            apply_oc_breach_mc_cold(
+                                &mut ts[..=j],
+                                &mut self.breach_counts[test_idx],
+                                numerator,
+                                denominator,
+                                test.trigger_ratio,
+                                &mut i_rem_acc,
+                            );
+                            any_test_breached = true;
+                        }
+                    }
+                    CoverageTestType::InterestCoverage => {
+                        let mut den_acc = NeumaierAccumulator::new();
+                        for st in &ts[..=j] {
+                            den_acc.add((st.cur_bal + st.cur_pik) * st.monthly_coupon);
+                        }
+                        let denominator = den_acc.sum();
+                        if denominator > 1e-15 && (ic_num / denominator) < test.trigger_ratio {
+                            if !any_div {
+                                for st in ts.iter_mut() {
+                                    st.div_prin_paid = 0.0;
+                                }
+                                any_div = true;
+                            }
+                            apply_ic_breach_mc_cold(
+                                &mut ts[..=j],
+                                &mut self.breach_counts[test_idx],
+                                ic_num,
+                                denominator,
+                                test.trigger_ratio,
+                                &mut i_rem_acc,
+                            );
+                            any_test_breached = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let i_for_res = i_rem_acc.sum().max(0.0);
+        if deal.reserve.is_some() && self.reserve_bal < reserve_target && i_for_res > 0.0 {
+            let dep = i_for_res.min(reserve_target - self.reserve_bal);
+            self.reserve_bal += dep;
+            reserve_deposit += dep;
+            i_rem_acc.add(-dep);
+        }
+
+        if deal.turbo.enabled
+            && period >= deal.turbo.start_month
+            && (!deal.turbo.activate_on_oc_breach_only || any_test_breached)
+        {
+            let i_for_turbo = i_rem_acc.sum().max(0.0);
+            if i_for_turbo > 0.0 {
+                for st in ts.iter_mut() {
+                    st.turbo_prin_paid = 0.0;
+                }
+                any_turbo = true;
+                let turbo_budget = deal.turbo.excess_spread_share * i_for_turbo;
+                let mut turbo_rem = turbo_budget;
+                for &target_idx in &deal.turbo.target_tranche_indices {
+                    if turbo_rem <= 0.0 {
+                        break;
+                    }
+                    if target_idx >= num_rated {
+                        continue;
+                    }
+                    let st = &mut ts[target_idx];
+                    if st.cur_pik > 0.0 {
+                        let dp = turbo_rem.min(st.cur_pik);
+                        st.cur_pik -= dp;
+                        st.pik_paid += dp;
+                        turbo_rem -= dp;
+                    }
+                    if turbo_rem > 0.0 && st.cur_bal > 0.0 {
+                        let dn = turbo_rem.min(st.cur_bal);
+                        st.cum_prin_paid.add(dn);
+                        st.cur_bal = (st.init_bal - st.cum_prin_paid.sum()).max(0.0);
+                        st.turbo_prin_paid += dn;
+                        turbo_rem -= dn;
+                    }
+                }
+                i_rem_acc.add(-(turbo_budget - turbo_rem));
+            }
+        }
+
+        let i_tail = i_rem_acc.sum().max(0.0);
+        let mut unallocated_excess = 0.0_f64;
+        if let Some(eq_idx) = equity_idx {
+            ts[eq_idx].int_paid += i_tail;
+        } else {
+            unallocated_excess += i_tail;
+        }
+
+        let mut p_rem_acc = NeumaierAccumulator::new();
+        p_rem_acc.add(p.total_principal_proceeds);
+
+        if unpaid_fee > 0.0 {
+            let p_avail = p_rem_acc.sum().max(0.0);
+            if p_avail > 0.0 {
+                let cure = p_avail.min(unpaid_fee);
+                p_rem_acc.add(-cure);
+                fees_paid += cure;
+                unpaid_fee -= cure;
+            }
+        }
+        let _ = unpaid_fee;
+        if any_senior_shortfall {
+            for st in &mut ts[..num_rated] {
+                if st.unpaid_senior_int > 0.0 {
+                    let p_avail = p_rem_acc.sum().max(0.0);
+                    if p_avail > 0.0 {
+                        let cure = p_avail.min(st.unpaid_senior_int);
+                        p_rem_acc.add(-cure);
+                        st.int_paid += cure;
+                        st.unpaid_senior_int -= cure;
+                    }
+                }
+            }
+        }
+
+        for st in &mut ts[..num_rated] {
+            let mut p_avail = p_rem_acc.sum().max(0.0);
+            if p_avail <= 0.0 {
+                break;
+            }
+            if any_pik_active && st.cur_pik > 0.0 {
+                let dp = p_avail.min(st.cur_pik);
+                st.cur_pik -= dp;
+                st.pik_paid += dp;
+                p_rem_acc.add(-dp);
+                p_avail = p_rem_acc.sum().max(0.0);
+            }
+            if p_avail > 0.0 && st.cur_bal > 0.0 {
+                let dn = p_avail.min(st.cur_bal);
+                st.cum_prin_paid.add(dn);
+                st.cur_bal = (st.init_bal - st.cum_prin_paid.sum()).max(0.0);
+                st.reg_prin_paid += dn;
+                p_rem_acc.add(-dn);
+            }
+        }
+
+        let p_tail = p_rem_acc.sum().max(0.0);
+        if let Some(eq_idx) = equity_idx {
+            let eq = &mut ts[eq_idx];
+            eq.reg_prin_paid += p_tail;
+            eq.cum_prin_paid.add(p_tail);
+            eq.cur_bal = (eq.init_bal - eq.cum_prin_paid.sum()).max(0.0);
+        } else {
+            unallocated_excess += p_tail;
+        }
+
+        let mut sources = NeumaierAccumulator::new();
+        sources.add(p.gross_interest);
+        sources.add(p.total_principal_proceeds);
+        sources.add(reserve_draw);
+
+        let mut uses = NeumaierAccumulator::new();
+        uses.add(fees_paid);
+        uses.add(reserve_deposit);
+        uses.add(unallocated_excess);
+
+        let t_years = ((p_idx + 1) as f64) * inv_12;
+
+        for (st, cf_slot) in ts.iter_mut().zip(cf_row.iter_mut()) {
+            let ip = st.int_paid;
+            let pp = st.pik_paid;
+            let rp = st.reg_prin_paid;
+            let dp = if any_div { st.div_prin_paid } else { 0.0 };
+            let tp = if any_turbo { st.turbo_prin_paid } else { 0.0 };
+
+            let prin = rp + dp + tp;
+            let total_cf = if pp == 0.0 && dp == 0.0 && tp == 0.0 {
+                ip + rp
+            } else {
+                let mut cf_acc = NeumaierAccumulator::new();
+                cf_acc.add(ip);
+                cf_acc.add(pp);
+                cf_acc.add(rp);
+                cf_acc.add(dp);
+                cf_acc.add(tp);
+                cf_acc.sum()
+            };
+
+            uses.add(ip);
+            if pp != 0.0 {
+                uses.add(pp);
+            }
+            uses.add(rp);
+            if dp != 0.0 {
+                uses.add(dp);
+            }
+            if tp != 0.0 {
+                uses.add(tp);
+            }
+
+            let dcf = total_cf * df;
+            st.pv_acc.add(dcf);
+            *cf_slot += dcf;
+
+            if prin != 0.0 {
+                st.wal_w_acc.add(t_years * prin);
+                st.wal_t_acc.add(prin);
+            }
+        }
+
+        let signed_diff = sources.diff(uses);
+        if signed_diff.abs() > deal.conservation_tolerance {
+            return report_invariant_violation_cold(
+                period,
+                signed_diff,
+                deal.conservation_tolerance,
+            );
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn finalize_mc_path(
+        &self,
+        pre: &WaterfallPrecomputed,
+        pv_out: &mut [f64],
+        wal_out: &mut [f64],
+        loss_out: &mut [f64],
+        trigger_breach_counts: &mut [usize],
+    ) {
+        for (dst, &bc) in trigger_breach_counts
+            .iter_mut()
+            .zip(self.breach_counts.iter())
+        {
+            if bc > 0 {
+                *dst += 1;
+            }
+        }
+        for (j, st) in self.mc_state[..pre.m].iter().enumerate() {
+            pv_out[j] = st.pv_acc.sum();
+            let denom = st.wal_t_acc.sum();
+            wal_out[j] = if denom <= 0.0 {
+                0.0
+            } else {
+                st.wal_w_acc.sum() / denom
+            };
+            loss_out[j] = st.cur_bal;
+        }
+    }
+
+    /// Execute the deterministic multi-tranche waterfall against a pre-computed collateral schedule,
+    /// reusing scratch buffers stored on `self` (zero per-scenario scratch Vec allocations).
+    pub(crate) fn run_deterministic_from_collateral_into(
+        &mut self,
+        deal: &DealSpec,
+        pre: &WaterfallPrecomputed,
+        collateral: &CollateralSchedule,
+        index_rates: Option<&[f64]>,
+        forced_call_month: Option<u32>,
+        disable_cleanup: bool,
+    ) -> Result<WaterfallResult> {
+        let m = pre.m;
+        let equity_idx = pre.equity_idx;
+        let num_rated = pre.num_rated;
+        let num_tests = pre.num_tests;
+        let init_bal = &pre.init_bal;
+
+        self.cur_bal.copy_from_slice(init_bal);
         self.cum_prin_paid.fill(NeumaierAccumulator::new());
         self.cur_pik.fill(0.0);
-        self.breach_counts.fill(0);
-        self.pv_accs.fill(NeumaierAccumulator::new());
-        self.wal_weighted_accs.fill(NeumaierAccumulator::new());
-        self.wal_total_accs.fill(NeumaierAccumulator::new());
+        self.reserve_bal = deal.reserve.map_or(0.0, |r| r.initial_balance);
 
-        let mut reserve_bal = deal.reserve.map_or(0.0, |r| r.initial_balance);
+        let mut tranche_cash_flows: Vec<Vec<TranchePeriodCashFlow>> = (0..m)
+            .map(|_| Vec::with_capacity(collateral.periods.len()))
+            .collect();
+        let mut trigger_history: Vec<TriggerPeriodState> =
+            Vec::with_capacity(collateral.periods.len() * num_tests);
+        let mut first_breach_period: Vec<Option<u32>> = vec![None; num_tests];
+        self.breach_counts.fill(0);
+
+        let mut realized_periods: Vec<CollateralPeriodCashFlow> =
+            Vec::with_capacity(collateral.periods.len());
+        let mut call_executed_month: Option<u32> = None;
+
+        let mut max_period_imbalance = 0.0_f64;
+        let mut total_sources_acc = NeumaierAccumulator::new();
+        let mut total_uses_acc = NeumaierAccumulator::new();
+
         let mut prev_pipe_par = 0.0_f64;
         let mut prev_pipe_rec = 0.0_f64;
+        let cleanup_factor = if disable_cleanup {
+            None
+        } else {
+            deal.call_spec.cleanup_call_factor
+        };
 
-        let n_periods = collateral_periods.len();
-        let inv_init_coll = 1.0 / deal.collateral.initial_balance;
-
-        for (p_idx, raw_p) in collateral_periods.iter().enumerate() {
+        for (p_idx, raw_p) in collateral.periods.iter().enumerate() {
             let period = raw_p.period;
 
-            let triggered_call = if let Some(cleanup_factor) = deal.call_spec.cleanup_call_factor {
+            // Phase A — Clean-Up Call / Optional Redemption Check
+            let triggered_call = if let Some(forced) = forced_call_month {
+                period == forced
+            } else if let Some(cf) = cleanup_factor {
                 period > 1
                     && raw_p.beginning_balance > 0.0
-                    && (raw_p.beginning_balance * inv_init_coll) <= cleanup_factor
+                    && (raw_p.beginning_balance / deal.collateral.initial_balance) <= cf
             } else {
                 false
             };
 
             let p = if triggered_call {
-                let wac = pool_annual_wac(deal.collateral.coupon, Some(index_rates), p_idx)?;
+                call_executed_month = Some(period);
+                let wac = pool_annual_wac(deal.collateral.coupon, index_rates, p_idx)?;
                 let gross_interest = raw_p.beginning_balance * (wac / 12.0);
                 let servicing_fee =
                     raw_p.beginning_balance * (deal.collateral.servicing_fee_rate / 12.0);
@@ -614,7 +1113,8 @@ impl WaterfallWorkspace {
                 *raw_p
             };
 
-            let idx_rate = index_rates[p_idx.min(index_rates.len() - 1)];
+            realized_periods.push(p);
+
             for j in 0..m {
                 self.beg_bal[j] = self.cur_bal[j];
                 self.beg_pik[j] = self.cur_pik[j];
@@ -627,7 +1127,7 @@ impl WaterfallWorkspace {
                 self.div_prin_paid[j] = 0.0;
                 self.turbo_prin_paid[j] = 0.0;
 
-                let ann_rate = tranche_annual_coupon_from_rate(deal.tranches[j].coupon, idx_rate);
+                let ann_rate = tranche_annual_coupon(deal.tranches[j].coupon, index_rates, p_idx);
                 self.annual_coupons[j] = ann_rate;
                 self.monthly_coupons[j] = ann_rate / 12.0;
             }
@@ -637,7 +1137,7 @@ impl WaterfallWorkspace {
             let mut reserve_draw = 0.0_f64;
             let mut reserve_deposit = 0.0_f64;
 
-            let is_last_period = triggered_call || p_idx + 1 == n_periods;
+            let is_last_period = triggered_call || p_idx + 1 == collateral.periods.len();
             let reserve_target = match deal.reserve {
                 Some(r) => {
                     if is_last_period || p.ending_balance <= 1e-12 {
@@ -650,18 +1150,18 @@ impl WaterfallWorkspace {
                 None => 0.0,
             };
 
-            if deal.reserve.is_some() && reserve_bal > reserve_target {
-                let release = reserve_bal - reserve_target;
-                reserve_bal -= release;
+            if deal.reserve.is_some() && self.reserve_bal > reserve_target {
+                let release = self.reserve_bal - reserve_target;
+                self.reserve_bal -= release;
                 reserve_draw += release;
                 i_rem_acc.add(release);
             }
 
             let total_fees_due = p.trustee_fee + p.servicing_fee;
             let i_cur = i_rem_acc.sum().max(0.0);
-            if i_cur < total_fees_due && reserve_bal > 0.0 {
-                let draw = (total_fees_due - i_cur).min(reserve_bal);
-                reserve_bal -= draw;
+            if i_cur < total_fees_due && self.reserve_bal > 0.0 {
+                let draw = (total_fees_due - i_cur).min(self.reserve_bal);
+                self.reserve_bal -= draw;
                 reserve_draw += draw;
                 i_rem_acc.add(draw);
             }
@@ -680,9 +1180,9 @@ impl WaterfallWorkspace {
                 self.int_due[j] = carrying_beg * self.monthly_coupons[j];
 
                 let i_now = i_rem_acc.sum().max(0.0);
-                if !tr.deferrable && i_now < self.int_due[j] && reserve_bal > 0.0 {
-                    let draw = (self.int_due[j] - i_now).min(reserve_bal);
-                    reserve_bal -= draw;
+                if !tr.deferrable && i_now < self.int_due[j] && self.reserve_bal > 0.0 {
+                    let draw = (self.int_due[j] - i_now).min(self.reserve_bal);
+                    self.reserve_bal -= draw;
                     reserve_draw += draw;
                     i_rem_acc.add(draw);
                 }
@@ -720,14 +1220,16 @@ impl WaterfallWorkspace {
                                 den_acc.add(self.cur_bal[u] + self.cur_pik[u]);
                             }
                             let denominator = den_acc.sum();
-                            if denominator > 1e-15 {
+                            let (ratio, breached, cure_req, diverted) = if denominator <= 1e-15 {
+                                (f64::INFINITY, false, 0.0, 0.0)
+                            } else {
                                 let r = numerator / denominator;
                                 if r < test.trigger_ratio {
                                     let req =
                                         (denominator - numerator / test.trigger_ratio).max(0.0);
                                     let budget = i_rem_acc.sum().max(0.0).min(req).min(denominator);
                                     let applied = DiversionBuffers {
-                                        init_bal: &pre.init_bal,
+                                        init_bal,
                                         cum_prin_paid: &mut self.cum_prin_paid,
                                         cur_pik: &mut self.cur_pik,
                                         cur_bal: &mut self.cur_bal,
@@ -736,10 +1238,31 @@ impl WaterfallWorkspace {
                                     }
                                     .apply(budget, 0..=j);
                                     i_rem_acc.add(-applied);
-                                    any_test_breached = true;
-                                    self.breach_counts[test_idx] += 1;
+                                    (r, true, req, applied)
+                                } else {
+                                    (r, false, 0.0, 0.0)
+                                }
+                            };
+                            if breached {
+                                any_test_breached = true;
+                                self.breach_counts[test_idx] += 1;
+                                if first_breach_period[test_idx].is_none() {
+                                    first_breach_period[test_idx] = Some(period);
                                 }
                             }
+                            trigger_history.push(TriggerPeriodState {
+                                period,
+                                test_index: test_idx,
+                                test_type: test.test_type,
+                                tested_tranche_index: j,
+                                numerator,
+                                denominator,
+                                ratio,
+                                threshold: test.trigger_ratio,
+                                breached,
+                                cure_amount_required: cure_req,
+                                diverted_interest: diverted,
+                            });
                         }
                         CoverageTestType::InterestCoverage => {
                             let numerator =
@@ -751,7 +1274,9 @@ impl WaterfallWorkspace {
                                 );
                             }
                             let denominator = den_acc.sum();
-                            if denominator > 1e-15 {
+                            let (ratio, breached, cure_req, diverted) = if denominator <= 1e-15 {
+                                (f64::INFINITY, false, 0.0, 0.0)
+                            } else {
                                 let r = numerator / denominator;
                                 if r < test.trigger_ratio {
                                     let mut delta_i =
@@ -779,7 +1304,7 @@ impl WaterfallWorkspace {
                                     let req = req_acc.sum();
                                     let budget = i_rem_acc.sum().max(0.0).min(req);
                                     let applied = DiversionBuffers {
-                                        init_bal: &pre.init_bal,
+                                        init_bal,
                                         cum_prin_paid: &mut self.cum_prin_paid,
                                         cur_pik: &mut self.cur_pik,
                                         cur_bal: &mut self.cur_bal,
@@ -788,19 +1313,40 @@ impl WaterfallWorkspace {
                                     }
                                     .apply(budget, 0..=j);
                                     i_rem_acc.add(-applied);
-                                    any_test_breached = true;
-                                    self.breach_counts[test_idx] += 1;
+                                    (r, true, req, applied)
+                                } else {
+                                    (r, false, 0.0, 0.0)
+                                }
+                            };
+                            if breached {
+                                any_test_breached = true;
+                                self.breach_counts[test_idx] += 1;
+                                if first_breach_period[test_idx].is_none() {
+                                    first_breach_period[test_idx] = Some(period);
                                 }
                             }
+                            trigger_history.push(TriggerPeriodState {
+                                period,
+                                test_index: test_idx,
+                                test_type: test.test_type,
+                                tested_tranche_index: j,
+                                numerator,
+                                denominator,
+                                ratio,
+                                threshold: test.trigger_ratio,
+                                breached,
+                                cure_amount_required: cure_req,
+                                diverted_interest: diverted,
+                            });
                         }
                     }
                 }
             }
 
             let i_for_res = i_rem_acc.sum().max(0.0);
-            if deal.reserve.is_some() && reserve_bal < reserve_target && i_for_res > 0.0 {
-                let dep = i_for_res.min(reserve_target - reserve_bal);
-                reserve_bal += dep;
+            if deal.reserve.is_some() && self.reserve_bal < reserve_target && i_for_res > 0.0 {
+                let dep = i_for_res.min(reserve_target - self.reserve_bal);
+                self.reserve_bal += dep;
                 reserve_deposit += dep;
                 i_rem_acc.add(-dep);
             }
@@ -829,9 +1375,8 @@ impl WaterfallWorkspace {
                     if turbo_rem > 0.0 && self.cur_bal[target_idx] > 0.0 {
                         let dn = turbo_rem.min(self.cur_bal[target_idx]);
                         self.cum_prin_paid[target_idx].add(dn);
-                        self.cur_bal[target_idx] = (pre.init_bal[target_idx]
-                            - self.cum_prin_paid[target_idx].sum())
-                        .max(0.0);
+                        self.cur_bal[target_idx] =
+                            (init_bal[target_idx] - self.cum_prin_paid[target_idx].sum()).max(0.0);
                         self.turbo_prin_paid[target_idx] += dn;
                         turbo_rem -= dn;
                     }
@@ -888,7 +1433,7 @@ impl WaterfallWorkspace {
                 if p_avail > 0.0 && self.cur_bal[j] > 0.0 {
                     let dn = p_avail.min(self.cur_bal[j]);
                     self.cum_prin_paid[j].add(dn);
-                    self.cur_bal[j] = (pre.init_bal[j] - self.cum_prin_paid[j].sum()).max(0.0);
+                    self.cur_bal[j] = (init_bal[j] - self.cum_prin_paid[j].sum()).max(0.0);
                     self.reg_prin_paid[j] += dn;
                     p_rem_acc.add(-dn);
                 }
@@ -899,7 +1444,7 @@ impl WaterfallWorkspace {
                 self.reg_prin_paid[eq_idx] += p_tail;
                 self.cum_prin_paid[eq_idx].add(p_tail);
                 self.cur_bal[eq_idx] =
-                    (pre.init_bal[eq_idx] - self.cum_prin_paid[eq_idx].sum()).max(0.0);
+                    (init_bal[eq_idx] - self.cum_prin_paid[eq_idx].sum()).max(0.0);
             } else {
                 unallocated_excess += p_tail;
             }
@@ -913,9 +1458,6 @@ impl WaterfallWorkspace {
             uses.add(fees_paid);
             uses.add(reserve_deposit);
             uses.add(unallocated_excess);
-
-            let df = discount_factors[p_idx];
-            let t_years = ((p_idx + 1) as f64) / 12.0;
 
             for j in 0..m {
                 uses.add(self.int_paid[j]);
@@ -932,23 +1474,39 @@ impl WaterfallWorkspace {
                 cf_acc.add(self.turbo_prin_paid[j]);
                 let total_cf = cf_acc.sum();
 
-                let dcf = total_cf * df;
-                self.pv_accs[j].add(dcf);
-                disc_cf_sums_flat[j * horizon_len + p_idx].add(dcf);
-
-                let prin = self.reg_prin_paid[j] + self.div_prin_paid[j] + self.turbo_prin_paid[j];
-                self.wal_weighted_accs[j].add(t_years * prin);
-                self.wal_total_accs[j].add(prin);
+                tranche_cash_flows[j].push(TranchePeriodCashFlow {
+                    period,
+                    beginning_balance: self.beg_bal[j],
+                    beginning_pik_balance: self.beg_pik[j],
+                    coupon_rate_annual: self.annual_coupons[j],
+                    interest_due: self.int_due[j],
+                    interest_paid: self.int_paid[j],
+                    pik_capitalized: self.pik_cap[j],
+                    pik_paid: self.pik_paid[j],
+                    unpaid_senior_shortfall: self.unpaid_senior_int[j],
+                    regular_principal_paid: self.reg_prin_paid[j],
+                    diversion_principal_paid: self.div_prin_paid[j],
+                    turbo_principal_paid: self.turbo_prin_paid[j],
+                    ending_balance: self.cur_bal[j],
+                    ending_pik_balance: self.cur_pik[j],
+                    total_cash_flow: total_cf,
+                });
             }
 
             let signed_diff = sources.diff(uses);
-            if signed_diff.abs() > deal.conservation_tolerance {
+            let abs_diff = signed_diff.abs();
+            if abs_diff > max_period_imbalance {
+                max_period_imbalance = abs_diff;
+            }
+            if abs_diff > deal.conservation_tolerance {
                 return Err(LoanpriceError::WaterfallInvariantViolation {
                     period,
                     imbalance: signed_diff,
                     tolerance: deal.conservation_tolerance,
                 });
             }
+            total_sources_acc.merge(sources);
+            total_uses_acc.merge(uses);
 
             prev_pipe_par = p.pipeline_default_par;
             prev_pipe_rec = p.pipeline_expected_recovery;
@@ -958,23 +1516,22 @@ impl WaterfallWorkspace {
             }
         }
 
-        for k in 0..num_tests {
-            if self.breach_counts[k] > 0 {
-                trigger_breach_counts[k] += 1;
-            }
-        }
-        for j in 0..m {
-            pv_out[j] = self.pv_accs[j].sum();
-            let denom = self.wal_total_accs[j].sum();
-            wal_out[j] = if denom <= 0.0 {
-                0.0
-            } else {
-                self.wal_weighted_accs[j].sum() / denom
-            };
-            loss_out[j] = self.cur_bal[j];
-        }
+        let finalized_collateral = if call_executed_month.is_some() {
+            summarize_collateral_periods(deal.collateral.initial_balance, realized_periods)
+        } else {
+            collateral.clone()
+        };
 
-        Ok(())
+        Ok(WaterfallResult {
+            collateral: finalized_collateral,
+            tranche_cash_flows,
+            trigger_history,
+            first_breach_period,
+            breach_counts: self.breach_counts.clone(),
+            call_executed_month,
+            max_period_imbalance,
+            total_sources_minus_uses: total_sources_acc.diff(total_uses_acc),
+        })
     }
 }
 
@@ -1008,535 +1565,15 @@ pub fn run_waterfall_from_collateral(
             ));
         }
     }
-
-    let m = pre.m;
-    let equity_idx = pre.equity_idx;
-    let num_rated = pre.num_rated;
-    let num_tests = pre.num_tests;
-
-    let mut cur_bal = pre.init_bal.clone();
-    let init_bal = &pre.init_bal;
-    let mut cum_prin_paid: Vec<NeumaierAccumulator> = vec![NeumaierAccumulator::new(); m];
-    let mut cur_pik: Vec<f64> = vec![0.0_f64; m];
-    let mut reserve_bal = deal.reserve.map_or(0.0, |r| r.initial_balance);
-
-    let mut tranche_cash_flows: Vec<Vec<TranchePeriodCashFlow>> = (0..m)
-        .map(|_| Vec::with_capacity(collateral.periods.len()))
-        .collect();
-    let mut trigger_history: Vec<TriggerPeriodState> =
-        Vec::with_capacity(collateral.periods.len() * num_tests);
-    let mut first_breach_period: Vec<Option<u32>> = vec![None; num_tests];
-    let mut breach_counts: Vec<u32> = vec![0; num_tests];
-
-    let mut realized_periods: Vec<CollateralPeriodCashFlow> =
-        Vec::with_capacity(collateral.periods.len());
-    let mut call_executed_month: Option<u32> = None;
-
-    let mut max_period_imbalance = 0.0_f64;
-    let mut total_sources_acc = NeumaierAccumulator::new();
-    let mut total_uses_acc = NeumaierAccumulator::new();
-
-    let mut prev_pipe_par = 0.0_f64;
-    let mut prev_pipe_rec = 0.0_f64;
-
-    let mut beg_bal = vec![0.0_f64; m];
-    let mut beg_pik = vec![0.0_f64; m];
-    let mut annual_coupons = vec![0.0_f64; m];
-    let mut monthly_coupons = vec![0.0_f64; m];
-    let mut int_due = vec![0.0_f64; m];
-    let mut int_paid = vec![0.0_f64; m];
-    let mut pik_cap = vec![0.0_f64; m];
-    let mut pik_paid = vec![0.0_f64; m];
-    let mut unpaid_senior_int = vec![0.0_f64; m];
-    let mut reg_prin_paid = vec![0.0_f64; m];
-    let mut div_prin_paid = vec![0.0_f64; m];
-    let mut turbo_prin_paid = vec![0.0_f64; m];
-
-    for (p_idx, raw_p) in collateral.periods.iter().enumerate() {
-        let period = raw_p.period;
-
-        // Phase A — Clean-Up Call / Optional Redemption Check
-        let triggered_call = if let Some(forced) = forced_call_month {
-            period == forced
-        } else if let Some(cleanup_factor) = deal.call_spec.cleanup_call_factor {
-            period > 1
-                && raw_p.beginning_balance > 0.0
-                && (raw_p.beginning_balance / deal.collateral.initial_balance) <= cleanup_factor
-        } else {
-            false
-        };
-
-        let p = if triggered_call {
-            call_executed_month = Some(period);
-            let wac = pool_annual_wac(deal.collateral.coupon, index_rates, p_idx)?;
-            let gross_interest = raw_p.beginning_balance * (wac / 12.0);
-            let servicing_fee =
-                raw_p.beginning_balance * (deal.collateral.servicing_fee_rate / 12.0);
-            let trustee_fee = raw_p.beginning_balance * (deal.collateral.trustee_fee_rate / 12.0);
-            let eta = match deal.collateral.terminal_recovery {
-                TerminalRecoveryPolicy::SettleAtMaturity { settlement_factor } => settlement_factor,
-                TerminalRecoveryPolicy::CollectPostMaturity => 1.0,
-            };
-            let scheduled_principal = raw_p.beginning_balance * deal.call_spec.call_price_factor;
-            let recovery_inflow = eta * prev_pipe_rec;
-            let realized_loss = (prev_pipe_par - recovery_inflow).max(0.0);
-            CollateralPeriodCashFlow {
-                period,
-                seasoning_age: raw_p.seasoning_age,
-                beginning_balance: raw_p.beginning_balance,
-                smm: 0.0,
-                mdr: 0.0,
-                lgd: 0.0,
-                default_amount: 0.0,
-                surviving_balance: raw_p.beginning_balance,
-                gross_interest,
-                servicing_fee,
-                trustee_fee,
-                scheduled_principal,
-                prepayment_principal: 0.0,
-                recovery_inflow,
-                realized_loss,
-                total_principal_proceeds: scheduled_principal + recovery_inflow,
-                ending_balance: 0.0,
-                pipeline_default_par: 0.0,
-                pipeline_expected_recovery: 0.0,
-            }
-        } else {
-            *raw_p
-        };
-
-        realized_periods.push(p);
-
-        // Reset per-period scratch arrays
-        for j in 0..m {
-            beg_bal[j] = cur_bal[j];
-            beg_pik[j] = cur_pik[j];
-            int_due[j] = 0.0;
-            int_paid[j] = 0.0;
-            pik_cap[j] = 0.0;
-            pik_paid[j] = 0.0;
-            unpaid_senior_int[j] = 0.0;
-            reg_prin_paid[j] = 0.0;
-            div_prin_paid[j] = 0.0;
-            turbo_prin_paid[j] = 0.0;
-
-            let ann_rate = tranche_annual_coupon(deal.tranches[j].coupon, index_rates, p_idx);
-            annual_coupons[j] = ann_rate;
-            monthly_coupons[j] = ann_rate / 12.0;
-        }
-
-        // Phase B — Interest Waterfall
-        let mut i_rem_acc = NeumaierAccumulator::new();
-        i_rem_acc.add(p.gross_interest);
-        let mut reserve_draw = 0.0_f64;
-        let mut reserve_deposit = 0.0_f64;
-
-        let is_last_period = triggered_call || p_idx + 1 == collateral.periods.len();
-        let reserve_target = match deal.reserve {
-            Some(r) => {
-                if is_last_period || p.ending_balance <= 1e-12 {
-                    0.0
-                } else {
-                    r.target_balance
-                        .max(r.target_factor_of_collateral * p.ending_balance)
-                }
-            }
-            None => 0.0,
-        };
-
-        // Release excess cash reserve above target into Interest Waterfall
-        if deal.reserve.is_some() && reserve_bal > reserve_target {
-            let release = reserve_bal - reserve_target;
-            reserve_bal -= release;
-            reserve_draw += release;
-            i_rem_acc.add(release);
-        }
-
-        // Step 1: Senior Fees (trustee/admin then servicing)
-        let total_fees_due = p.trustee_fee + p.servicing_fee;
-        let i_cur = i_rem_acc.sum().max(0.0);
-        if i_cur < total_fees_due && reserve_bal > 0.0 {
-            let draw = (total_fees_due - i_cur).min(reserve_bal);
-            reserve_bal -= draw;
-            reserve_draw += draw;
-            i_rem_acc.add(draw);
-        }
-        let admin_paid = i_rem_acc.sum().max(0.0).min(p.trustee_fee);
-        i_rem_acc.add(-admin_paid);
-        let serv_paid = i_rem_acc.sum().max(0.0).min(p.servicing_fee);
-        i_rem_acc.add(-serv_paid);
-        let mut fees_paid = admin_paid + serv_paid;
-        let mut unpaid_fee = (total_fees_due - fees_paid).max(0.0);
-
-        let mut any_test_breached = false;
-
-        // Step 2: Rated Classes (j = 0..num_rated)
-        for j in 0..num_rated {
-            let tr = &deal.tranches[j];
-            let carrying_beg = beg_bal[j] + beg_pik[j];
-            int_due[j] = carrying_beg * monthly_coupons[j];
-
-            // 2(a) Current Interest
-            let i_now = i_rem_acc.sum().max(0.0);
-            if !tr.deferrable && i_now < int_due[j] && reserve_bal > 0.0 {
-                let draw = (int_due[j] - i_now).min(reserve_bal);
-                reserve_bal -= draw;
-                reserve_draw += draw;
-                i_rem_acc.add(draw);
-            }
-            let paid = i_rem_acc.sum().max(0.0).min(int_due[j]);
-            i_rem_acc.add(-paid);
-            int_paid[j] += paid;
-
-            let shortfall = (int_due[j] - paid).max(0.0);
-            if shortfall > 0.0 {
-                if tr.deferrable {
-                    pik_cap[j] += shortfall;
-                    cur_pik[j] += shortfall;
-                } else {
-                    unpaid_senior_int[j] += shortfall;
-                }
-            }
-
-            // 2(b) Prior PIK Cure before subordinate classes
-            let i_after_int = i_rem_acc.sum().max(0.0);
-            if tr.deferrable && beg_pik[j] > 0.0 && i_after_int > 0.0 {
-                let cure_pik = i_after_int.min(beg_pik[j]).min(cur_pik[j]);
-                i_rem_acc.add(-cure_pik);
-                cur_pik[j] -= cure_pik;
-                pik_paid[j] += cure_pik;
-            }
-
-            // 2(c) Coverage Tests attached to class j (OC before IC via flat CSR index)
-            for &test_idx in pre.tests_for_tranche(j) {
-                let test = &deal.coverage_tests[test_idx];
-                match test.test_type {
-                    CoverageTestType::Overcollateralization => {
-                        let numerator = p.ending_balance
-                            + p.total_principal_proceeds
-                            + test.defaulted_collateral_haircut * p.pipeline_expected_recovery;
-                        let mut den_acc = NeumaierAccumulator::new();
-                        for u in 0..=j {
-                            den_acc.add(cur_bal[u] + cur_pik[u]);
-                        }
-                        let denominator = den_acc.sum();
-                        let (ratio, breached, cure_req, diverted) = if denominator <= 1e-15 {
-                            (f64::INFINITY, false, 0.0, 0.0)
-                        } else {
-                            let r = numerator / denominator;
-                            if r < test.trigger_ratio {
-                                let req = (denominator - numerator / test.trigger_ratio).max(0.0);
-                                let budget = i_rem_acc.sum().max(0.0).min(req).min(denominator);
-                                let applied = DiversionBuffers {
-                                    init_bal,
-                                    cum_prin_paid: &mut cum_prin_paid,
-                                    cur_pik: &mut cur_pik,
-                                    cur_bal: &mut cur_bal,
-                                    pik_paid: &mut pik_paid,
-                                    div_prin_paid: &mut div_prin_paid,
-                                }
-                                .apply(budget, 0..=j);
-                                i_rem_acc.add(-applied);
-                                (r, true, req, applied)
-                            } else {
-                                (r, false, 0.0, 0.0)
-                            }
-                        };
-                        if breached {
-                            any_test_breached = true;
-                            breach_counts[test_idx] += 1;
-                            if first_breach_period[test_idx].is_none() {
-                                first_breach_period[test_idx] = Some(period);
-                            }
-                        }
-                        trigger_history.push(TriggerPeriodState {
-                            period,
-                            test_index: test_idx,
-                            test_type: test.test_type,
-                            tested_tranche_index: j,
-                            numerator,
-                            denominator,
-                            ratio,
-                            threshold: test.trigger_ratio,
-                            breached,
-                            cure_amount_required: cure_req,
-                            diverted_interest: diverted,
-                        });
-                    }
-                    CoverageTestType::InterestCoverage => {
-                        let numerator =
-                            (p.gross_interest - p.servicing_fee - p.trustee_fee).max(0.0);
-                        let mut den_acc = NeumaierAccumulator::new();
-                        for u in 0..=j {
-                            den_acc.add((cur_bal[u] + cur_pik[u]) * monthly_coupons[u]);
-                        }
-                        let denominator = den_acc.sum();
-                        let (ratio, breached, cure_req, diverted) = if denominator <= 1e-15 {
-                            (f64::INFINITY, false, 0.0, 0.0)
-                        } else {
-                            let r = numerator / denominator;
-                            if r < test.trigger_ratio {
-                                let mut delta_i =
-                                    (denominator - numerator / test.trigger_ratio).max(0.0);
-                                let mut req_acc = NeumaierAccumulator::new();
-                                for u in 0..=j {
-                                    let cu = monthly_coupons[u];
-                                    let carry = cur_bal[u] + cur_pik[u];
-                                    if carry > 0.0 && delta_i > 0.0 {
-                                        if cu > 0.0 {
-                                            let xu = carry.min(delta_i / cu);
-                                            req_acc.add(xu);
-                                            delta_i = (delta_i - cu * xu).max(0.0);
-                                        } else {
-                                            let junior_paying = ((u + 1)..=j).any(|v| {
-                                                monthly_coupons[v] > 0.0
-                                                    && (cur_bal[v] + cur_pik[v]) > 0.0
-                                            });
-                                            if junior_paying {
-                                                req_acc.add(carry);
-                                            }
-                                        }
-                                    }
-                                }
-                                let req = req_acc.sum();
-                                let budget = i_rem_acc.sum().max(0.0).min(req);
-                                let applied = DiversionBuffers {
-                                    init_bal,
-                                    cum_prin_paid: &mut cum_prin_paid,
-                                    cur_pik: &mut cur_pik,
-                                    cur_bal: &mut cur_bal,
-                                    pik_paid: &mut pik_paid,
-                                    div_prin_paid: &mut div_prin_paid,
-                                }
-                                .apply(budget, 0..=j);
-                                i_rem_acc.add(-applied);
-                                (r, true, req, applied)
-                            } else {
-                                (r, false, 0.0, 0.0)
-                            }
-                        };
-                        if breached {
-                            any_test_breached = true;
-                            breach_counts[test_idx] += 1;
-                            if first_breach_period[test_idx].is_none() {
-                                first_breach_period[test_idx] = Some(period);
-                            }
-                        }
-                        trigger_history.push(TriggerPeriodState {
-                            period,
-                            test_index: test_idx,
-                            test_type: test.test_type,
-                            tested_tranche_index: j,
-                            numerator,
-                            denominator,
-                            ratio,
-                            threshold: test.trigger_ratio,
-                            breached,
-                            cure_amount_required: cure_req,
-                            diverted_interest: diverted,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Step 3: Reserve Account Replenishment
-        let i_for_res = i_rem_acc.sum().max(0.0);
-        if deal.reserve.is_some() && reserve_bal < reserve_target && i_for_res > 0.0 {
-            let dep = i_for_res.min(reserve_target - reserve_bal);
-            reserve_bal += dep;
-            reserve_deposit += dep;
-            i_rem_acc.add(-dep);
-        }
-
-        // Step 4: Excess-Spread Turbo Amortization
-        let i_for_turbo = i_rem_acc.sum().max(0.0);
-        if deal.turbo.enabled
-            && period >= deal.turbo.start_month
-            && i_for_turbo > 0.0
-            && (!deal.turbo.activate_on_oc_breach_only || any_test_breached)
-        {
-            let turbo_budget = deal.turbo.excess_spread_share * i_for_turbo;
-            let mut turbo_rem = turbo_budget;
-            for &target_idx in &deal.turbo.target_tranche_indices {
-                if turbo_rem <= 0.0 {
-                    break;
-                }
-                if target_idx >= num_rated {
-                    continue;
-                }
-                if cur_pik[target_idx] > 0.0 {
-                    let dp = turbo_rem.min(cur_pik[target_idx]);
-                    cur_pik[target_idx] -= dp;
-                    pik_paid[target_idx] += dp;
-                    turbo_rem -= dp;
-                }
-                if turbo_rem > 0.0 && cur_bal[target_idx] > 0.0 {
-                    let dn = turbo_rem.min(cur_bal[target_idx]);
-                    cum_prin_paid[target_idx].add(dn);
-                    cur_bal[target_idx] =
-                        (init_bal[target_idx] - cum_prin_paid[target_idx].sum()).max(0.0);
-                    turbo_prin_paid[target_idx] += dn;
-                    turbo_rem -= dn;
-                }
-            }
-            let turbo_used = turbo_budget - turbo_rem;
-            i_rem_acc.add(-turbo_used);
-        }
-
-        // Step 5: Equity Residual Interest Distribution
-        let i_tail = i_rem_acc.sum().max(0.0);
-        let mut unallocated_excess = 0.0_f64;
-        if let Some(eq_idx) = equity_idx {
-            int_paid[eq_idx] += i_tail;
-        } else {
-            unallocated_excess += i_tail;
-        }
-
-        // Phase C — Principal Waterfall (Neumaier-compensated residual prevents 1-ULP drift on $500M calls)
-        let mut p_rem_acc = NeumaierAccumulator::new();
-        p_rem_acc.add(p.total_principal_proceeds);
-
-        // C.1 Senior Shortfall Cure (unpaid fees then unpaid non-deferrable senior interest)
-        if unpaid_fee > 0.0 {
-            let p_avail = p_rem_acc.sum().max(0.0);
-            if p_avail > 0.0 {
-                let cure = p_avail.min(unpaid_fee);
-                p_rem_acc.add(-cure);
-                fees_paid += cure;
-                unpaid_fee -= cure;
-            }
-        }
-        let _ = unpaid_fee;
-        for j in 0..num_rated {
-            if unpaid_senior_int[j] > 0.0 {
-                let p_avail = p_rem_acc.sum().max(0.0);
-                if p_avail > 0.0 {
-                    let cure = p_avail.min(unpaid_senior_int[j]);
-                    p_rem_acc.add(-cure);
-                    int_paid[j] += cure;
-                    unpaid_senior_int[j] -= cure;
-                }
-            }
-        }
-
-        // C.2 Sequential Rated Tranche Principal Paydown (PIK first, then par)
-        for j in 0..num_rated {
-            let mut p_avail = p_rem_acc.sum().max(0.0);
-            if p_avail <= 0.0 {
-                break;
-            }
-            if cur_pik[j] > 0.0 {
-                let dp = p_avail.min(cur_pik[j]);
-                cur_pik[j] -= dp;
-                pik_paid[j] += dp;
-                p_rem_acc.add(-dp);
-                p_avail = p_rem_acc.sum().max(0.0);
-            }
-            if p_avail > 0.0 && cur_bal[j] > 0.0 {
-                let dn = p_avail.min(cur_bal[j]);
-                cum_prin_paid[j].add(dn);
-                cur_bal[j] = (init_bal[j] - cum_prin_paid[j].sum()).max(0.0);
-                reg_prin_paid[j] += dn;
-                p_rem_acc.add(-dn);
-            }
-        }
-
-        // C.3 Equity Residual Principal Distribution
-        let p_tail = p_rem_acc.sum().max(0.0);
-        if let Some(eq_idx) = equity_idx {
-            reg_prin_paid[eq_idx] += p_tail;
-            cum_prin_paid[eq_idx].add(p_tail);
-            cur_bal[eq_idx] = (init_bal[eq_idx] - cum_prin_paid[eq_idx].sum()).max(0.0);
-        } else {
-            unallocated_excess += p_tail;
-        }
-
-        // Record per-tranche cash flows and audit Phase D conservation
-        let mut sources = NeumaierAccumulator::new();
-        sources.add(p.gross_interest);
-        sources.add(p.total_principal_proceeds);
-        sources.add(reserve_draw);
-
-        let mut uses = NeumaierAccumulator::new();
-        uses.add(fees_paid);
-        uses.add(reserve_deposit);
-        uses.add(unallocated_excess);
-
-        for j in 0..m {
-            uses.add(int_paid[j]);
-            uses.add(pik_paid[j]);
-            uses.add(reg_prin_paid[j]);
-            uses.add(div_prin_paid[j]);
-            uses.add(turbo_prin_paid[j]);
-
-            let mut cf_acc = NeumaierAccumulator::new();
-            cf_acc.add(int_paid[j]);
-            cf_acc.add(pik_paid[j]);
-            cf_acc.add(reg_prin_paid[j]);
-            cf_acc.add(div_prin_paid[j]);
-            cf_acc.add(turbo_prin_paid[j]);
-            let total_cf = cf_acc.sum();
-
-            tranche_cash_flows[j].push(TranchePeriodCashFlow {
-                period,
-                beginning_balance: beg_bal[j],
-                beginning_pik_balance: beg_pik[j],
-                coupon_rate_annual: annual_coupons[j],
-                interest_due: int_due[j],
-                interest_paid: int_paid[j],
-                pik_capitalized: pik_cap[j],
-                pik_paid: pik_paid[j],
-                unpaid_senior_shortfall: unpaid_senior_int[j],
-                regular_principal_paid: reg_prin_paid[j],
-                diversion_principal_paid: div_prin_paid[j],
-                turbo_principal_paid: turbo_prin_paid[j],
-                ending_balance: cur_bal[j],
-                ending_pik_balance: cur_pik[j],
-                total_cash_flow: total_cf,
-            });
-        }
-
-        let signed_diff = sources.diff(uses);
-        let abs_diff = signed_diff.abs();
-        if abs_diff > max_period_imbalance {
-            max_period_imbalance = abs_diff;
-        }
-        if abs_diff > deal.conservation_tolerance {
-            return Err(LoanpriceError::WaterfallInvariantViolation {
-                period,
-                imbalance: signed_diff,
-                tolerance: deal.conservation_tolerance,
-            });
-        }
-        total_sources_acc.merge(sources);
-        total_uses_acc.merge(uses);
-
-        prev_pipe_par = p.pipeline_default_par;
-        prev_pipe_rec = p.pipeline_expected_recovery;
-
-        if triggered_call {
-            break;
-        }
-    }
-
-    // Reconstruct finalized CollateralSchedule matching realized (possibly called) periods
-    let finalized_collateral = if call_executed_month.is_some() {
-        summarize_collateral_periods(deal.collateral.initial_balance, realized_periods)
-    } else {
-        collateral.clone()
-    };
-
-    Ok(WaterfallResult {
-        collateral: finalized_collateral,
-        tranche_cash_flows,
-        trigger_history,
-        first_breach_period,
-        breach_counts,
-        call_executed_month,
-        max_period_imbalance,
-        total_sources_minus_uses: total_sources_acc.diff(total_uses_acc),
-    })
+    let mut ws = WaterfallWorkspace::new(&pre);
+    ws.run_deterministic_from_collateral_into(
+        deal,
+        &pre,
+        collateral,
+        index_rates,
+        forced_call_month,
+        false,
+    )
 }
 
 #[inline]
@@ -1561,6 +1598,107 @@ fn tranche_annual_coupon(
 ) -> f64 {
     let idx_rate = index_rates.map_or(0.0, |rates| rates[period_idx.min(rates.len() - 1)]);
     tranche_annual_coupon_from_rate(coupon, idx_rate)
+}
+
+#[cold]
+#[inline(never)]
+fn apply_oc_breach_mc_cold(
+    ts: &mut [TrancheMcState],
+    breach_count: &mut u32,
+    numerator: f64,
+    denominator: f64,
+    trigger_ratio: f64,
+    i_rem_acc: &mut NeumaierAccumulator,
+) {
+    let req = (denominator - numerator / trigger_ratio).max(0.0);
+    let budget = i_rem_acc.sum().max(0.0).min(req).min(denominator);
+    let mut rem = budget;
+    for st in ts.iter_mut() {
+        if rem <= 0.0 {
+            break;
+        }
+        if st.cur_pik > 0.0 {
+            let dp = rem.min(st.cur_pik);
+            st.cur_pik -= dp;
+            st.pik_paid += dp;
+            rem -= dp;
+        }
+        if rem > 0.0 && st.cur_bal > 0.0 {
+            let dn = rem.min(st.cur_bal);
+            st.cum_prin_paid.add(dn);
+            st.cur_bal = (st.init_bal - st.cum_prin_paid.sum()).max(0.0);
+            st.div_prin_paid += dn;
+            rem -= dn;
+        }
+    }
+    i_rem_acc.add(-(budget - rem));
+    *breach_count += 1;
+}
+
+#[cold]
+#[inline(never)]
+fn apply_ic_breach_mc_cold(
+    ts: &mut [TrancheMcState],
+    breach_count: &mut u32,
+    numerator: f64,
+    denominator: f64,
+    trigger_ratio: f64,
+    i_rem_acc: &mut NeumaierAccumulator,
+) {
+    let mut delta_i = (denominator - numerator / trigger_ratio).max(0.0);
+    let mut req_acc = NeumaierAccumulator::new();
+    let j_len = ts.len();
+    for u in 0..j_len {
+        let cu = ts[u].monthly_coupon;
+        let carry = ts[u].cur_bal + ts[u].cur_pik;
+        if carry > 0.0 && delta_i > 0.0 {
+            if cu > 0.0 {
+                let xu = carry.min(delta_i / cu);
+                req_acc.add(xu);
+                delta_i = (delta_i - cu * xu).max(0.0);
+            } else {
+                let junior_paying = ts[(u + 1)..j_len]
+                    .iter()
+                    .any(|st| st.monthly_coupon > 0.0 && (st.cur_bal + st.cur_pik) > 0.0);
+                if junior_paying {
+                    req_acc.add(carry);
+                }
+            }
+        }
+    }
+    let req = req_acc.sum();
+    let budget = i_rem_acc.sum().max(0.0).min(req);
+    let mut rem = budget;
+    for st in ts.iter_mut() {
+        if rem <= 0.0 {
+            break;
+        }
+        if st.cur_pik > 0.0 {
+            let dp = rem.min(st.cur_pik);
+            st.cur_pik -= dp;
+            st.pik_paid += dp;
+            rem -= dp;
+        }
+        if rem > 0.0 && st.cur_bal > 0.0 {
+            let dn = rem.min(st.cur_bal);
+            st.cum_prin_paid.add(dn);
+            st.cur_bal = (st.init_bal - st.cum_prin_paid.sum()).max(0.0);
+            st.div_prin_paid += dn;
+            rem -= dn;
+        }
+    }
+    i_rem_acc.add(-(budget - rem));
+    *breach_count += 1;
+}
+
+#[cold]
+#[inline(never)]
+fn report_invariant_violation_cold(period: u32, imbalance: f64, tolerance: f64) -> Result<()> {
+    Err(LoanpriceError::WaterfallInvariantViolation {
+        period,
+        imbalance,
+        tolerance,
+    })
 }
 
 struct DiversionBuffers<'a> {

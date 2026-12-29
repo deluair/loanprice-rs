@@ -2,7 +2,8 @@
   "engine": "python_numpy_scipy",
   "python_version": "3.12.3",
   "numpy_version": "2.6.0",
-  "peak_rss_mb": 398.87890625,
+  "peak_rss_mb": 396.0078125,
+  "scale_ms_median": 895.5976460129023,
   "parity": {
     "command": "parity",
     "input_path": "/tmp/rust-econ-fleet/repos/loanprice-rs/benchmarks/data/parity.csv",
@@ -10,7 +11,7 @@
     "mc_paths": 1000,
     "seed": 42,
     "index_rate": 0.045,
-    "elapsed_ms": 176.37140597798862,
+    "elapsed_ms": 172.45317899505608,
     "curve_bootstrap_parity": {
       "max_par_repricing_error": 2.220446049250313e-16,
       "points": [
@@ -484,15 +485,15 @@
     "runs": 1,
     "num_paths": 1000,
     "seed": 42,
-    "cold_ms": 155.8929629973136,
+    "cold_ms": 153.7202830077149,
     "warm_runs_ms": [
-      156.73843800323084
+      156.23722499003634
     ],
-    "median_ms": 156.73843800323084,
-    "min_ms": 156.73843800323084,
-    "max_ms": 156.73843800323084,
-    "mean_ms": 156.73843800323084,
-    "paths_per_sec": 6380.055924631501,
+    "median_ms": 156.23722499003634,
+    "min_ms": 156.23722499003634,
+    "max_ms": 156.23722499003634,
+    "mean_ms": 156.23722499003634,
+    "paths_per_sec": 6400.523307193741,
     "estimates": {
       "empirical_securitization": {
         "row_count": 430,
@@ -808,17 +809,17 @@
     "runs": 3,
     "num_paths": 10000,
     "seed": 42,
-    "cold_ms": 891.8598949967418,
+    "cold_ms": 896.7635399894789,
     "warm_runs_ms": [
-      926.0204720194452,
-      894.2346439871471,
-      974.0559800120536
+      893.2203149888664,
+      937.7202700125054,
+      895.5976460129023
     ],
-    "median_ms": 926.0204720194452,
-    "min_ms": 894.2346439871471,
-    "max_ms": 974.0559800120536,
-    "mean_ms": 931.4370320062153,
-    "paths_per_sec": 10798.897326958895,
+    "median_ms": 895.5976460129023,
+    "min_ms": 893.2203149888664,
+    "max_ms": 937.7202700125054,
+    "mean_ms": 908.8460770047581,
+    "paths_per_sec": 11165.728320656994,
     "estimates": {
       "empirical_securitization": {
         "row_count": 2898,

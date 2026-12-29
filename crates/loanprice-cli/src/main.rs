@@ -1970,6 +1970,26 @@ fn run_bench_cmd(args: &[String]) -> Result<String> {
         0.0
     };
 
+    let (single_thread_ms, single_thread_cold_ms) = if threads == 1 {
+        (median_ms, cold_ms)
+    } else {
+        let t1_cold = Instant::now();
+        let _ = execute_estimation_pipeline(input_path, ust_override, 1, num_paths, seed)?;
+        let c1_ms = t1_cold.elapsed().as_secs_f64() * 1_000.0;
+        let mut warm_1t = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t1_run = Instant::now();
+            let _ = execute_estimation_pipeline(input_path, ust_override, 1, num_paths, seed)?;
+            warm_1t.push(t1_run.elapsed().as_secs_f64() * 1_000.0);
+        }
+        (empirical_quantile(&mut warm_1t, 0.50)?, c1_ms)
+    };
+    let scaling_speedup = if median_ms > 0.0 {
+        single_thread_ms / median_ms
+    } else {
+        1.0
+    };
+
     let warm_json: Vec<JsonValue> = warm_ms.iter().map(|&v| JsonValue::Float(v)).collect();
 
     let payload = JsonValue::Object(vec![
@@ -1989,10 +2009,31 @@ fn run_bench_cmd(args: &[String]) -> Result<String> {
         ("cold_ms".to_string(), JsonValue::Float(cold_ms)),
         ("warm_runs_ms".to_string(), JsonValue::Array(warm_json)),
         ("median_ms".to_string(), JsonValue::Float(median_ms)),
+        ("scale_ms_median".to_string(), JsonValue::Float(median_ms)),
         ("min_ms".to_string(), JsonValue::Float(min_ms)),
         ("max_ms".to_string(), JsonValue::Float(max_ms)),
         ("mean_ms".to_string(), JsonValue::Float(mean_ms)),
         ("paths_per_sec".to_string(), JsonValue::Float(paths_per_sec)),
+        (
+            "threads_scaling".to_string(),
+            JsonValue::Object(vec![
+                ("single_thread_count".to_string(), JsonValue::Int(1)),
+                (
+                    "multi_thread_count".to_string(),
+                    JsonValue::Int(threads as i64),
+                ),
+                (
+                    "single_thread_cold_ms".to_string(),
+                    JsonValue::Float(single_thread_cold_ms),
+                ),
+                (
+                    "single_thread_ms".to_string(),
+                    JsonValue::Float(single_thread_ms),
+                ),
+                ("multi_thread_ms".to_string(), JsonValue::Float(median_ms)),
+                ("speedup".to_string(), JsonValue::Float(scaling_speedup)),
+            ]),
+        ),
         ("estimates".to_string(), last_out.estimates),
     ]);
     let json = payload.to_json_pretty()?;

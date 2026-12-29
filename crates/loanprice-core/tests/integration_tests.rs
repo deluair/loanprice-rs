@@ -2280,3 +2280,100 @@ fn audit_regression_basel_ma_singularity_nan_matvec_hw_small_kappa_and_dur_overf
         Err(LoanpriceError::NumericalInstability { .. })
     ));
 }
+
+#[test]
+fn deepening_pass2_tiled_matmul_workspace_and_chebyshev_erfc() {
+    use loanprice_core::linalg::{
+        lu_solve_with_workspace, qr_householder_with_workspace, DenseWorkspace,
+    };
+
+    // 1. Tiled 64x64x64 + 4x4 register-blocked matmul across tile boundaries and tails (70x65 * 65x71)
+    let (m, k, n) = (70_usize, 65_usize, 71_usize);
+    let a_data: Vec<f64> = (0..(m * k))
+        .map(|idx| ((idx * 17 + 3) % 29) as f64 * 0.1 - 1.4)
+        .collect();
+    let b_data: Vec<f64> = (0..(k * n))
+        .map(|idx| ((idx * 13 + 7) % 31) as f64 * 0.1 - 1.5)
+        .collect();
+    let a = Matrix::from_row_major(m, k, a_data.clone()).expect("a");
+    let b = Matrix::from_row_major(k, n, b_data.clone()).expect("b");
+    let c = a.matmul(&b).expect("tiled matmul");
+    let mut out_buf = vec![0.0_f64; m * n];
+    a.matmul_into(&b, &mut out_buf).expect("matmul_into");
+    assert_eq!(c.as_slice(), out_buf.as_slice());
+
+    let mut max_err = 0.0_f64;
+    for i in 0..m {
+        for j in 0..n {
+            let mut ref_sum = 0.0_f64;
+            for p in 0..k {
+                ref_sum += a_data[i * k + p] * b_data[p * n + j];
+            }
+            max_err = max_err.max((c.get(i, j).unwrap() - ref_sum).abs());
+        }
+    }
+    assert!(max_err < 1e-12, "tiled matmul max_err={max_err}");
+
+    // 2. Reusable DenseWorkspace for LU solve and row-major QR factorization
+    let mut ws = DenseWorkspace::with_capacity(35, 20);
+    let sys1 = Matrix::from_row_major(3, 3, vec![4.0, 1.0, 2.0, 1.0, 5.0, 1.0, 2.0, 1.0, 6.0])
+        .expect("sys1");
+    let mut x1 = [0.0_f64; 3];
+    lu_solve_with_workspace(&sys1, &[1.0, 2.0, 3.0], &mut ws, &mut x1).expect("lu ws 1");
+    let x1_ref = lu_solve(&sys1, &[1.0, 2.0, 3.0]).expect("lu ref 1");
+    for (g, r) in x1.iter().zip(x1_ref.iter()) {
+        assert!((g - r).abs() < 1e-14);
+    }
+
+    let rect_data: Vec<f64> = (0..(35 * 20))
+        .map(|idx| {
+            let r = idx / 20;
+            let c = idx % 20;
+            if r == c {
+                5.0 + c as f64 * 0.25
+            } else {
+                (((idx * 19 + 5) % 23) as f64 - 11.0) * 0.05
+            }
+        })
+        .collect();
+    let rect = Matrix::from_row_major(35, 20, rect_data).expect("rect");
+    let (q, r) = qr_householder_with_workspace(&rect, &mut ws).expect("qr ws");
+    assert!(max_matrix_diff(&q.matmul(&r).unwrap(), &rect) < 1e-12);
+    let qtq = q.transpose().unwrap().matmul(&q).unwrap();
+    assert!(max_matrix_diff(&qtq, &Matrix::identity(35).unwrap()) < 1e-12);
+
+    // 3. Odd path count under antithetic pairing matches exact path count & preserves determinism
+    let mut deal = canonical_clo_500m_benchmark_deal();
+    deal.collateral.remaining_term_months = 24;
+    deal.collateral.original_term_months = 24;
+    let market = StochasticMarketConfig {
+        num_paths: 17,
+        horizon_months: 30,
+        seed: 99,
+        antithetic: true,
+        num_threads: Some(4),
+        short_rate: ShortRateModel::Vasicek {
+            r0: 0.045,
+            kappa: 0.15,
+            theta: 0.045,
+            sigma: 0.01,
+        },
+        corr_rate_credit: -0.2,
+        corr_rate_prepay: -0.3,
+        corr_credit_prepay: 0.1,
+        credit_ar1_phi: 0.8,
+        prepay_shock_vol: 0.10,
+        mortgage_spread_over_short: 0.018,
+    };
+    let mc_4t = run_monte_carlo_waterfall(&deal, &market, None, RootSolverConfig::default())
+        .expect("mc odd 4t");
+    let mut market_1t = market;
+    market_1t.num_threads = Some(1);
+    let mc_1t = run_monte_carlo_waterfall(&deal, &market_1t, None, RootSolverConfig::default())
+        .expect("mc odd 1t");
+    assert_eq!(mc_4t.num_paths, 17);
+    for (t4, t1) in mc_4t.tranches.iter().zip(mc_1t.tranches.iter()) {
+        assert!((t4.present_value.mean - t1.present_value.mean).abs() < 1e-6);
+        assert!((t4.wal_years.mean - t1.wal_years.mean).abs() < 1e-12);
+    }
+}

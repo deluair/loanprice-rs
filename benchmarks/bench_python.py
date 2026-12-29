@@ -1925,6 +1925,7 @@ def main() -> int:
         "python_version": sys.version.split()[0],
         "numpy_version": np.__version__,
         "peak_rss_mb": peak_rss_mb,
+        "scale_ms_median": float(scale_bench["median_ms"]),
         "parity": parity_result,
         "parity_bench": parity_bench,
         "scale_bench": scale_bench,
@@ -1939,6 +1940,7 @@ def main() -> int:
         "parity_bench_median_ms": round(parity_bench["median_ms"], 2),
         "scale_bench_cold_ms": round(scale_bench["cold_ms"], 2),
         "scale_bench_median_ms": round(scale_bench["median_ms"], 2),
+        "scale_ms_median": round(float(scale_bench["median_ms"]), 2),
         "scale_paths_per_sec": round(scale_bench["paths_per_sec"], 1),
     }
     print(json.dumps(summary, indent=2))
