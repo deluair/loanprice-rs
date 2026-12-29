@@ -1,0 +1,12 @@
+[package]
+name = "loanprice-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency command-line interface for loanprice-core RAROC, EIR/OAS, and CLO/RMBS waterfall benchmarks"
+
+# STRICT RULE: depends ONLY on loanprice-core — ZERO external crates.
+[dependencies]
+loanprice-core = { path = "../loanprice-core" }

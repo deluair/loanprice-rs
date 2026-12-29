@@ -1,0 +1,11 @@
+[package]
+name = "loanprice-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure base Rust core engine for RAROC loan pricing, EIR/IRR/OAS analytics, and multi-tranche CLO/RMBS waterfalls"
+
+# STRICT RULE: ZERO EXTERNAL DEPENDENCIES — Rust std only.
+[dependencies]
