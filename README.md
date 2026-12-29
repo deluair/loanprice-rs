@@ -241,6 +241,78 @@ fn main() -> Result<()> {
 
 ---
 
+## Python, R & Stata Wrappers (Zero Extra Crates)
+
+After building `loanprice-cli` (`cargo build --release`), Economics and Finance researchers can call the compiled Rust engine directly from Python, R, or Stata—no PyO3, no Cython, no Rcpp, and no SSC packages required. All wrappers auto-discover `loanprice-cli` via `LOANPRICE_CLI`, `$CARGO_TARGET_DIR/{release,debug}`, `./target/{release,debug}`, or `PATH`.
+
+### Python ([`wrappers/python/loanprice_py.py`](wrappers/python/loanprice_py.py))
+
+Marshals NumPy arrays, dicts, pandas DataFrames, or CSV paths automatically and returns typed dataclasses with `numpy.ndarray` vectors (`python3 -m doctest wrappers/python/loanprice_py.py` runs the embedded doctest suite):
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+import numpy as np
+import loanprice_py as lp
+
+# Batch-price a loan portfolio (analytic Basel II/III IRB RAROC)
+port = lp.price_loan_portfolio({
+    "loan_id": ["CORP_IG", "SME_5Y"],
+    "drawn_principal": np.array([10_000_000.0, 5_000_000.0]),
+    "pd": np.array([0.015, 0.008]),
+    "lgd": np.array([0.45, 0.35]),
+    "exposure_class": ["corporate", "sme"],
+}, paths=0)
+print(port.breakeven_coupon, port.credit_spread_over_ftp_bps, port.economic_capital)
+
+# Deterministic CLO/RMBS waterfall + 10,000-path OAS & RAROC hurdle
+wf = lp.waterfall(index_rate=0.045)
+mc = lp.monte_carlo(paths=10_000, seed=42)
+rr = lp.raroc(pd=0.015, lgd=0.45, hurdle=0.15, paths=2_000, seed=42)
+```
+
+### R ([`wrappers/r/loanprice.R`](wrappers/r/loanprice.R))
+
+Marshals `data.frame`, `data.table`, or named parameter lists via `data.table::fwrite()` and parses JSON using a built-in base-R parser (uses `jsonlite` if installed) into tidy R lists and `data.frame`s:
+
+```r
+source("wrappers/r/loanprice.R")
+
+loans <- data.frame(
+  loan_id = c("CORP_IG", "SME_5Y"),
+  drawn_principal = c(10e6, 5e6),
+  pd = c(0.015, 0.008),
+  lgd = c(0.45, 0.35),
+  exposure_class = c("corporate", "sme"),
+  stringsAsFactors = FALSE
+)
+port <- loanprice_portfolio(loans, paths = 0L)   # returns tidy list with $loans data.frame
+wf   <- loanprice_waterfall(index_rate = 0.045)  # $tranches data.frame
+rr   <- loanprice_raroc(pd = 0.015, lgd = 0.45, hurdle = 0.15, paths = 2000L)
+```
+
+### Stata ([`wrappers/stata/loanprice.ado`](wrappers/stata/loanprice.ado))
+
+Exports active observations to a temporary CSV (`export delimited`), invokes `loanprice-cli` via `shell`, parses JSON in built-in Mata, and stores all scalars, macros, and matrices in both `e()` and `r()`:
+
+```stata
+adopath ++ "wrappers/stata"
+
+* 1. Analytic & Monte Carlo RAROC hurdle coupon (stores e() and r() scalars)
+loanprice, mode(raroc) pd(0.015) lgd(0.45) hurdle(0.15) paths(2000)
+display e(breakeven_coupon) "  " e(spread_bps) "  " r(economic_capital)
+
+* 2. Parallel loan-portfolio pricing from active dataset + generated variables
+loanprice drawn_principal pd lgd, paths(0) generate(lp_) replace
+matrix list e(loans)
+
+* 3. Deterministic waterfall & stochastic OAS matrices
+loanprice, mode(waterfall) indexrate(0.045)
+matrix list e(tranches)
+```
+
+---
+
 ## Numerical Parity & Local Verification
 
 Evaluated directly against [`benchmarks/results.json`](benchmarks/results.json) using `benchmarks/compare_parity.py` (parity tolerance `1e-10` on rates, ratios, WAL, IRR/EIR, duration/convexity, Z-spread, YTW, OC/IC dates & cures, RAROC, and per-$1-par normalized dollar cash flows; Monte Carlo statistical tolerance `|z| <= 4.5` across independent PRNG streams):
@@ -294,6 +366,10 @@ loanprice-rs/
 │   ├── loanprice-core/         # Zero-dependency core library (std only, #![forbid(unsafe_code)])
 │   │   └── src/                # error, rng, linalg, io, collateral, waterfall, curve, analytics, stochastic, raroc
 │   └── loanprice-cli/          # Zero-dependency CLI depending solely on loanprice-core
+├── wrappers/
+│   ├── python/loanprice_py.py  # Zero-extra-crate Python + NumPy wrapper with doctests & example
+│   ├── r/loanprice.R           # R wrapper (`data.table::fwrite` + base-R JSON parser -> tidy data.frame/list)
+│   └── stata/loanprice.ado     # Stata `.ado` command (temp CSV + `shell` + Mata JSON -> `e()`/`r()` scalars)
 ├── benchmarks/                 # Python, R 4.6.2, StataNow 19.5 SE oracles, compare_parity.py, results.json
 ├── docs/
 │   ├── MATH_SPEC.md            # Complete mathematical specification & citations
