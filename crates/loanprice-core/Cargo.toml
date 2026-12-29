@@ -9,3 +9,7 @@ description = "Pure base Rust core engine for RAROC loan pricing, EIR/IRR/OAS an
 
 # STRICT RULE: ZERO EXTERNAL DEPENDENCIES — Rust std only.
 [dependencies]
+
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
